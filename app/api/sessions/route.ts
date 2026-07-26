@@ -8,6 +8,7 @@ import { getServerClient } from '@/lib/db/supabase-server'
 import { v4 as uuidv4 } from 'uuid'
 import { MODULE_CONFIG } from '@/core/models/session'
 import type { ModuleType } from '@/core/models/session'
+import { getRequestUserId, requireSessionOwner } from '@/lib/server/session-auth'
 
 export async function POST(request: Request) {
   try {
@@ -129,12 +130,17 @@ export async function POST(request: Request) {
 export async function PATCH(request: Request) {
   try {
     const body = await request.json()
-    const { sessionId } = body
+    const { sessionId, userId } = body
     if (!sessionId) {
       return NextResponse.json({ error: 'sessionId required' }, { status: 400 })
     }
 
     const supabase = getServerClient()
+    const auth = await requireSessionOwner(supabase, sessionId, getRequestUserId(request, userId))
+    if (!auth.ok) {
+      return auth.response
+    }
+
     const { error } = await supabase
       .from('learning_sessions')
       .update({ status: 'completed' })

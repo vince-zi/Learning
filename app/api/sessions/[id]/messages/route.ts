@@ -5,6 +5,7 @@
 
 import { NextResponse } from 'next/server'
 import { getServerClient } from '@/lib/db/supabase-server'
+import { getRequestUserId, requireSessionOwner } from '@/lib/server/session-auth'
 
 export async function GET(
   request: Request,
@@ -14,6 +15,10 @@ export async function GET(
     const { id: sessionId } = await params
 
     const supabase = getServerClient()
+    const auth = await requireSessionOwner(supabase, sessionId, getRequestUserId(request))
+    if (!auth.ok) {
+      return auth.response
+    }
     
     // 1. Fetch messages
     const { data: messages, error: messagesError } = await supabase
@@ -26,12 +31,8 @@ export async function GET(
       return NextResponse.json({ error: messagesError.message }, { status: 500 })
     }
 
-    // 2. Fetch session details
-    const { data: session, error: sessionError } = await supabase
-      .from('learning_sessions')
-      .select('*')
-      .eq('id', sessionId)
-      .single()
+    // 2. Use the already authorized session details
+    const session = auth.session
 
     const sessionMapped = session ? {
       id: session.id,
