@@ -6,6 +6,7 @@
 import { NextResponse } from 'next/server'
 import { getServerClient } from '@/lib/db/supabase-server'
 import { v4 as uuidv4 } from 'uuid'
+import { attachAnonymousIdentityCookie } from '@/lib/server/anonymous-identity'
 
 export async function POST(request: Request) {
   try {
@@ -49,11 +50,15 @@ export async function POST(request: Request) {
       const dbPasscode = existingUser.passcode || ''
       if (dbPasscode === cleanPasscode) {
         // 暗号匹配成功，返回用户 ID 进行设备同步
-        return NextResponse.json({
+        const response = NextResponse.json({
           success: true,
           userId: existingUser.id,
           username: existingUser.nickname,
           status: 'synced',
+        })
+        return attachAnonymousIdentityCookie(response, {
+          userId: existingUser.id,
+          expiresAt: Date.now() + 60 * 60 * 24 * 180 * 1000,
         })
       } else {
         // 暗号匹配失败
@@ -100,11 +105,15 @@ export async function POST(request: Request) {
       console.warn('[English Profile Initial Insertion Failed]:', profileErr)
     }
 
-    return NextResponse.json({
+    const response = NextResponse.json({
       success: true,
       userId: newUserId,
       username: cleanUsername,
       status: 'registered',
+    })
+    return attachAnonymousIdentityCookie(response, {
+      userId: newUserId,
+      expiresAt: Date.now() + 60 * 60 * 24 * 180 * 1000,
     })
   } catch (err: any) {
     console.error('[User Sync Route Exception]:', err)

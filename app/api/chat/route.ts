@@ -5,6 +5,7 @@
 
 import { NextResponse } from 'next/server'
 import { getCachedProvider } from '@/interface/ai/provider-factory'
+import { mockAdapter } from '@/interface/ai/mock-adapter'
 import { SYSTEM_PROMPT } from '@/interface/prompts/system-prompt'
 import { ENGLISH_SYSTEM_PROMPT, ENGLISH_COACHING_OVERLAY } from '@/interface/prompts/english-system-prompt'
 import { diagnose } from '@/engine/diagnosis/cognitive-diagnosis'
@@ -17,135 +18,74 @@ import { photographyKnowledgeGraph } from '@/core/knowledge-graph/photography-gr
 import { englishKnowledgeGraph } from '@/core/knowledge-graph/english-graph'
 import { v4 as uuidv4 } from 'uuid'
 import { checkQuota, incrementUsage } from '@/lib/quota'
+import { LOCAL_TRANSLATION_CHALLENGES, createReviewChallenge, getReviewChallenge, parseLegacyReviewScenario, toLegacyReviewScenario, findBestMatchingChallenge, type ReviewChallenge } from '@/lib/review/challenges'
+import { getRequestUserId, requireSessionOwner } from '@/lib/server/session-auth'
+import { extractDeterministicMemory, getActiveMemoryKv, mergeMemoryFacts, parseLlmMemoryJson, type LearnerMemoryKv } from '@/lib/server/learner-memory'
 
-const LOCAL_TRANSLATION_CHALLENGES: Record<string, Array<{ cn: string; en: string; alternatives?: string[] }>> = {
-  'grammar-tense': [
-    { cn: '我昨天去了一家很棒的餐厅。', en: 'I went to a great restaurant yesterday', alternatives: ['I went to a wonderful restaurant yesterday', 'I visited a great restaurant yesterday'] },
-    { cn: '他上周买了一部新手机。', en: 'He bought a new phone last week', alternatives: ['He bought a new mobile last week', 'He bought a new mobile phone last week'] },
-    { cn: '我们三年前相遇。', en: 'We met three years ago', alternatives: ['We first met three years ago'] },
-    { cn: '我昨天晚上看了一场电影。', en: 'I watched a movie last night', alternatives: ['I watched a film last night', 'I saw a movie last night', 'I saw a film last night'] }
-  ],
-  'grammar-article': [
-    { cn: '这是一本非常有趣的书。', en: 'This is a very interesting book', alternatives: ['This book is very interesting'] },
-    { cn: '他在一家大公司当工程师。', en: 'He is an engineer in a large company', alternatives: ['He works as an engineer in a large company', 'He is an engineer in a big company', 'He works as an engineer in a big company'] },
-    { cn: '我今天吃了一个苹果和一根香蕉。', en: 'I ate an apple and a banana today', alternatives: ['I had an apple and a banana today', 'I ate an apple and banana today'] },
-    { cn: '她想买一件漂亮的手提包。', en: 'She wants to buy a beautiful handbag', alternatives: ['She wants to buy a pretty handbag', 'She wants to buy a beautiful bag', 'She would like to buy a beautiful handbag'] }
-  ],
-  'grammar-preposition': [
-    { cn: '我们讨论了这个问题。', en: 'We discussed this problem', alternatives: ['We discussed this issue', 'We discussed the problem', 'We discussed the issue'] },
-    { cn: '别忘了听音乐。', en: "Don't forget to listen to music", alternatives: ['Do not forget to listen to music'] },
-    { cn: '这完全取决于天气。', en: 'It completely depends on the weather', alternatives: ['It all depends on the weather', 'It depends entirely on the weather'] },
-    { cn: '我喜欢听音乐。', en: 'I like to listen to music', alternatives: ['I like listening to music', 'I love to listen to music', 'I love listening to music'] }
-  ],
-  'grammar-word-order': [
-    { cn: '我不喜欢学英语。', en: "I don't like to learn English", alternatives: ["I don't like learning English", "I do not like to learn English", "I do not like learning English", "I don't like to study English", "I don't like studying English"] },
-    { cn: '我不知道他在说什么。', en: "I don't know what he is saying", alternatives: ["I don't know what he is talking about", "I do not know what he is saying", "I don't know what he says"] },
-    { cn: '你不应该这么做。', en: 'You should not do this', alternatives: ["You shouldn't do this", "You should not do so", "You shouldn't do so"] },
-    { cn: '我不明白你在意什么。', en: "I don't understand what you care about", alternatives: ["I do not understand what you care about", "I don't understand what you mind"] }
-  ],
-  'grammar-agreement': [
-    { cn: '他每天都去图书馆学习。', en: 'He goes to the library to study every day', alternatives: ['He goes to the library for studying every day', 'He goes to the library to study everyday'] },
-    { cn: '她有很多想做的事。', en: 'She has many things she wants to do', alternatives: ['She has a lot of things she wants to do', 'She has many things to do', 'She has a lot of things to do'] },
-    { cn: '每个人都喜欢听音乐。', en: 'Everyone likes to listen to music', alternatives: ['Everyone likes listening to music', 'Everybody likes to listen to music', 'Everybody likes listening to music'] },
-    { cn: '我哥哥在一家 hospital 工作。', en: 'My brother works in a hospital', alternatives: ['My brother is working in a hospital'] }
-  ],
-  'vocabulary-choice': [
-    { cn: '这是一部非常好看的电影。', en: 'This is a very good movie', alternatives: ['This is a very good film', 'This is a great movie', 'This is a great film'] },
-    { cn: '我们遇到了一个重大问题。', en: 'We ran into a major problem', alternatives: ['We met a major problem', 'We encountered a major problem', 'We faced a major problem', 'We had a major problem', 'We ran into a big problem'] },
-    { cn: '这是一个极好的机会。', en: 'This is an excellent opportunity', alternatives: ['This is a great opportunity', 'This is a wonderful opportunity', 'This is a great chance', 'This is an excellent chance'] },
-    { cn: '他犯了一个严重的错误。', en: 'He made a serious mistake', alternatives: ['He made a grave mistake', 'He committed a serious mistake', 'He made a bad mistake'] }
-  ],
-  'expression-chinglish': [
-    { cn: '我真的很喜欢学英语。', en: 'I really like learning English', alternatives: ['I really like to learn English', 'I really like studying English', 'I really like to study English', 'I truly like learning English', 'I truly like to study English', 'I really love learning English', 'I really love to learn English', 'I really love studying English', 'I really love to study English'] },
-    { cn: '请帮我开一下灯。', en: 'Please turn on the light for me', alternatives: ['Please turn on the lights for me', 'Please help me turn on the light', 'Please help me turn on the lights'] },
-    { cn: '依我看，这个主意不错。', en: 'In my opinion, this is a good idea', alternatives: ['In my opinion, the idea is good', 'From my perspective, this is a good idea', 'I think this is a good idea'] },
-    { cn: '别忘了关电视。', en: "Don't forget to turn off the TV", alternatives: ["Do not forget to turn off the TV", "Don't forget to switch off the TV"] },
-    { cn: '我非常同意你的看法。', en: 'I completely agree with you', alternatives: ['I totally agree with you', 'I strongly agree with you', 'I agree with you completely'] },
-    { cn: '你觉得这个怎么样？', en: 'What do you think of this', alternatives: ['What do you think about this', 'How do you like this'] },
-    { cn: '我今天有很多工作要做。', en: 'I have a lot of work to do today', alternatives: ['I have much work to do today', 'I have a lot of work today'] },
-    { cn: '这对我来说非常重要。', en: 'This is very important to me', alternatives: ['This is highly important to me', 'This is extremely important to me', 'This is very important for me'] },
-    { cn: '我打算今天下午和朋友见面。', en: 'I plan to meet my friends this afternoon', alternatives: ["I plan to meet with my friends this afternoon", "I'm going to meet my friends this afternoon"] },
-    { cn: '你怎么认为？', en: 'What do you think', alternatives: ["What do you think about it", "What's your opinion"] }
-  ],
-  'expression-incomplete': [
-    { cn: '对不起，我不知道。', en: "Sorry, I don't know", alternatives: ["Sorry, I do not know", "I'm sorry, I don't know", "I'm sorry, I do not know"] },
-    { cn: '是的，我很乐意。', en: 'Yes, I would love to', alternatives: ["Yes, I'd love to", "Yes, I would like to", "Yes, I'd like to"] },
-    { cn: '不用谢，我的荣幸。', en: "You're welcome, my pleasure", alternatives: ["You are welcome, my pleasure", "You're welcome, it's my pleasure"] },
-    { cn: '没关系，别担心。', en: "It doesn't matter, don't worry", alternatives: ["It does not matter, don't worry", "No problem, don't worry"] }
-  ],
+
+function getWhyExplanation(errorType: string, original: string = ''): string {
+  const lower = (original || '').toLowerCase()
+
+  if (/very\s+(like|love|enjoy)/i.test(lower)) {
+    return '中文里习惯说"我很喜欢"，但英语中的 very 属于程度副词，不能直接修饰动词(like/love)。母语者习惯把 really 放在动词前，或者在句尾加上 very much。'
+  }
+  if (/open\s+the\s+(light|tv|computer)/i.test(lower)) {
+    return '英文中区分"物理开启"与"电路接通"。开关电器、灯具属于接通电路，必须使用 turn on / turn off；而 open / close 仅用于打开或关闭物理门窗、书本或盒子。'
+  }
+  if (/discuss\s+about/i.test(lower)) {
+    return 'discuss 本身就是一个及物动词（已经包含了"关于..."的涵义），后面可以直接接讨论的主题，不需要再加多余的介词 about。'
+  }
+  if (/(?:yesterday|last|ago)\b/i.test(lower) || /\b(go|buy|watch|finish|see|make|take)\b/i.test(lower)) {
+    return '英语时态讲究"时间锚定"。当句子明确发生在过去的时间点（如 yesterday, last week, ago），谓语动词必须变身使用过去式（如 go→went, watch→watched），保持时间概念上的一致。'
+  }
+
+  const defaultWhy: Record<string, string> = {
+    'grammar-tense': '过去发生的事情在英语中必须使用动词过去式，这是为了在时间维度上精准传达动作已完成的状态。',
+    'grammar-article': '英语中的单数可数名词不能单独裸奔，前面加上 a/an/the 可以明确指出词义的限定范围或泛指关系。',
+    'grammar-preposition': '介词是动词与名词之间的"逻辑黏合剂"，固定搭配是母语者长期积累形成的习惯，使用正确可以让表达更加自然地道。',
+    'grammar-word-order': '英语是严格遵循"主-动-宾"框架的语言，否定句与疑问句借用助动词可以使句子结构更加稳固清晰。',
+    'grammar-agreement': '第三人称单数主语与谓语动词的三单变形体现了主谓呼应原则，能够避免句法指代上的模糊。',
+    'vocabulary-choice': '地道表达讲究词汇间的"习惯性搭配 (Collocation)"，选择母语者高频使用的词汇能让表达更生动精准。',
+    'expression-chinglish': '避免逐字直译中文，采用符合英语天然语序和表达习惯的方式重新组织，是迈向流利英语的核心关键。',
+  }
+
+  return defaultWhy[errorType] || defaultWhy['expression-chinglish']
 }
 
-function getSyntacticFeatures(sentence: string): Set<string> {
-  const features = new Set<string>()
-  const lower = sentence.toLowerCase()
-
-  if (sentence.includes('?')) features.add('question')
-  else features.add('statement')
-
-  const words = lower.split(/\s+/).filter(Boolean)
-  if (words.length <= 4) features.add('length-short')
-  else if (words.length <= 8) features.add('length-medium')
-  else features.add('length-long')
-
-  if (/\b(should|must|can|could|would|will|may|might|shouldn't|can't|cannot|won't|wouldn't)\b/.test(lower)) {
-    features.add('has-modal')
-  }
-  if (/\b(don't|doesn't|didn't|isn't|aren't|wasn't|weren't|hasn't|haven't|hadn't|not)\b/.test(lower)) {
-    features.add('has-negation')
-  }
-  if (/\b(because|so|if|when|although|though|but|and|or|since|as)\b/.test(lower)) {
-    features.add('has-conjunction')
-  }
-  if (/\b(that|which|who|whom|whose|what|where|why|how)\b/.test(lower)) {
-    features.add('has-relative')
-  }
-  if (/\bto\s+[a-z]+\b/.test(lower)) {
-    features.add('has-infinitive')
-  }
-  if (/[a-z]ing\b/.test(lower)) {
-    features.add('has-gerund')
-  }
-  if (/\b(of|to|for|with|on|at|in|from|by|about|into|during|through|over|between|out)\b/.test(lower)) {
-    features.add('has-preposition')
-  }
-  if (/\b(a|an|the)\b/.test(lower)) {
-    features.add('has-article')
-  }
-
-  return features
-}
-
-function findBestMatchingChallenge(
-  correctSentence: string,
-  challenges: Array<{ cn: string; en: string; alternatives?: string[] }>
-) {
-  const targetFeatures = getSyntacticFeatures(correctSentence)
-  let bestChallenge = challenges[0]
-  let maxOverlap = -1
-
-  for (const challenge of challenges) {
-    const challengeFeatures = getSyntacticFeatures(challenge.en)
-    let overlapCount = 0
-    for (const f of targetFeatures) {
-      if (challengeFeatures.has(f)) {
-        overlapCount++
-      }
-    }
-    
-    if (overlapCount > maxOverlap) {
-      maxOverlap = overlapCount
-      bestChallenge = challenge
-    } else if (overlapCount === maxOverlap) {
-      const targetLen = correctSentence.split(/\s+/).length
-      const bestLen = bestChallenge.en.split(/\s+/).length
-      const chalLen = challenge.en.split(/\s+/).length
-      if (Math.abs(chalLen - targetLen) < Math.abs(bestLen - targetLen)) {
-        bestChallenge = challenge
+function editDistance(a: string, b: string): number {
+  if (a === b) return 0;
+  if (a.length === 0) return b.length;
+  if (b.length === 0) return a.length;
+  const matrix: number[][] = [];
+  for (let i = 0; i <= b.length; i++) matrix[i] = [i];
+  for (let j = 0; j <= a.length; j++) matrix[0][j] = j;
+  for (let i = 1; i <= b.length; i++) {
+    for (let j = 1; j <= a.length; j++) {
+      if (b.charAt(i - 1) === a.charAt(j - 1)) {
+        matrix[i][j] = matrix[i - 1][j - 1];
+      } else {
+        matrix[i][j] = Math.min(matrix[i - 1][j - 1] + 1, matrix[i][j - 1] + 1, matrix[i - 1][j] + 1);
       }
     }
   }
+  return matrix[b.length][a.length];
+}
 
-  return bestChallenge
+function checkWordSpellingAccuracy(wordsAttempt: string[], wordsCorrect: string[]): boolean {
+  if (wordsAttempt.length === 0 || wordsCorrect.length === 0) return false;
+  const correctSet = new Set(wordsCorrect);
+  for (const w of wordsAttempt) {
+    if (correctSet.has(w) || w.length <= 2) continue;
+    for (const c of wordsCorrect) {
+      if (c.length <= 2) continue;
+      const dist = editDistance(w, c);
+      if (dist > 0 && dist <= 2 && Math.abs(w.length - c.length) <= 1) {
+        console.log(`[Spelling Strict Check Failed] Word '${w}' looks like typo of '${c}'`);
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 export async function POST(request: Request) {
@@ -163,6 +103,11 @@ export async function POST(request: Request) {
       continueChatting = false,
       explanationPreference,
       reviewStage,
+      reviewRecordId,
+      reviewOriginalText,
+      reviewCorrectedText,
+      reviewScenario,
+      reviewChallenge,
     } = body
 
     const langPref = explanationPreference // null | 'chinese' | 'balanced' | 'english'
@@ -178,30 +123,23 @@ export async function POST(request: Request) {
       )
     }
 
-    const effectiveUserId = userId || `anon_${uuidv4()}`
+    const requestUserId = getRequestUserId(request)
 
     // --- 1. 获取会话信息与对话历史 ---
     const supabase = getServerClient()
-    const [sessionRes, historyRes] = await Promise.all([
-      supabase
-        .from('learning_sessions')
-        .select('*')
-        .eq('id', sessionId)
-        .single(),
-      supabase
-        .from('messages')
-        .select('*')
-        .eq('session_id', sessionId)
-        .order('created_at', { ascending: true })
-        .limit(100),
-    ])
-
-    const { data: sessionData, error: sessionErr } = sessionRes
-    const { data: historyMessages } = historyRes
-
-    if (sessionErr || !sessionData) {
-      return NextResponse.json({ error: 'Session not found' }, { status: 404 })
+    const auth = await requireSessionOwner(supabase, sessionId, requestUserId)
+    if (!auth.ok) {
+      return auth.response
     }
+    const sessionData = auth.session
+    const effectiveUserId = auth.userId
+
+    const { data: historyMessages } = await supabase
+      .from('messages')
+      .select('*')
+      .eq('session_id', sessionId)
+      .order('created_at', { ascending: true })
+      .limit(100)
 
     // 使用 session 的 user_id（来自 DB，比前端传来的 userId 更可靠）查询用户昵称
     // 避免 effectiveUserId 在 localStorage 清空时变成 anon_* 导致查不到昵称
@@ -218,9 +156,9 @@ export async function POST(request: Request) {
     
     // --- 1.0.5 加载长期记忆 KV 插槽 (Load long-term memory KV slots) ---
     const sessionUserId = sessionData.user_id || effectiveUserId
-    let memoryKv: Record<string, any> = {}
-    let activeMemoryKv: Record<string, any> = {}
-    if (isEnglish && sessionUserId && !sessionUserId.startsWith('anon_')) {
+    let memoryKv: LearnerMemoryKv = {}
+    let activeMemoryKv: Record<string, string> = {}
+    if (isEnglish && sessionUserId) {
       try {
         const { data: profileData } = await supabase
           .from('english_learner_profiles')
@@ -228,18 +166,8 @@ export async function POST(request: Request) {
           .eq('user_id', sessionUserId)
           .maybeSingle()
         if (profileData && profileData.learning_context_kv) {
-          memoryKv = profileData.learning_context_kv as Record<string, any>
-          const now = Date.now()
-          for (const [key, valObj] of Object.entries(memoryKv)) {
-            if (valObj && typeof valObj === 'object' && 'val' in valObj && 't' in valObj) {
-              const ageDays = (now - Number(valObj.t)) / (1000 * 60 * 60 * 24)
-              if (ageDays <= 14) {
-                activeMemoryKv[key] = valObj.val
-              }
-            } else {
-              activeMemoryKv[key] = valObj
-            }
-          }
+          memoryKv = profileData.learning_context_kv as LearnerMemoryKv
+          activeMemoryKv = getActiveMemoryKv(memoryKv)
         }
       } catch (err) {
         console.warn('Failed to fetch learning_context_kv:', err)
@@ -308,29 +236,44 @@ export async function POST(request: Request) {
       const isGlobal = sessionTheme === '全局温习' || sessionTheme === '全局针对训练' || sessionTheme === 'Free Conversation'
 
       if (isReviewMode) {
-        // 优化 1：温习模式仅按需加载特定/全局错题，绕过无关大模型上下文查询
+        // 优先使用前端显式传来的 reviewRecordId，或者 sessionTheme 中的物理 ID
         const specificIdMatch = sessionTheme.match(/^温习:\s*(.+)$/)
-        if (specificIdMatch && specificIdMatch[1]) {
-          const targetId = specificIdMatch[1]
-          const { data: errRecord } = await supabase
-            .from('error_records')
-            .select('id, original_text, corrected_text, error_type, error_pattern, severity, created_at, review_scenario')
-            .eq('id', targetId)
-            .single()
+        const targetId = reviewRecordId || (specificIdMatch && specificIdMatch[1])
+
+        if (targetId) {
+          const { data: errRecord } = await selectErrorRecordById(supabase, targetId)
           
           if (errRecord) {
+            if (reviewScenario && !errRecord.review_scenario) {
+              errRecord.review_scenario = reviewScenario
+            }
+            if (reviewChallenge && !errRecord.review_challenge) {
+              errRecord.review_challenge = reviewChallenge
+            }
             targetErrorToReview = errRecord
             globalNodeErrors = [errRecord]
           }
-        } else {
+        }
+
+        // 强力隔离保底舱：若数据库中因任何原因未能根据 ID 查出记录，使用前端 Payload 构建独占评测对象，绝不退回随机选题
+        if (!targetErrorToReview && (reviewOriginalText || reviewCorrectedText)) {
+          targetErrorToReview = {
+            id: targetId || reviewRecordId || 'temp_fallback_id',
+            original_text: reviewOriginalText || '',
+            corrected_text: reviewCorrectedText || '',
+            review_scenario: reviewScenario || '',
+            review_challenge: reviewChallenge || null,
+            error_type: 'expression-chinglish',
+            error_pattern: reviewStage === 1 ? ':stage-1' : ':stage-0',
+            _payloadOnly: true,
+          }
+          globalNodeErrors = [targetErrorToReview]
+        }
+        if (!targetErrorToReview) {
           // 全局温习: 获取所有活跃错题以进行选题
-          const { data: activeErrors } = await supabase
-            .from('error_records')
-            .select('id, original_text, corrected_text, error_type, error_pattern, severity, created_at, review_scenario')
-            .eq('user_id', userId)
-            .eq('noted_by_user', false)
+          const { data: activeErrors } = await selectActiveErrorRecords(supabase, effectiveUserId)
           
-          if (activeErrors) {
+          if (activeErrors && activeErrors.length > 0) {
             globalNodeErrors = activeErrors
             targetErrorToReview = selectTargetErrorSpacedRepetition(activeErrors)
           }
@@ -339,7 +282,8 @@ export async function POST(request: Request) {
         if (targetErrorToReview) {
           const pattern = targetErrorToReview.error_pattern || ''
           const dbStage = pattern.endsWith(':stage-1') ? 1 : 0
-          targetErrorStage = typeof reviewStage === 'number' ? reviewStage : dbStage
+          const isPayloadOnlyRecord = targetErrorToReview._payloadOnly === true
+          targetErrorStage = isPayloadOnlyRecord && typeof reviewStage === 'number' ? reviewStage : dbStage
           targetErrorTypeFriendly = getFriendlyErrorName(targetErrorToReview.error_type)
         }
       } else {
@@ -347,7 +291,7 @@ export async function POST(request: Request) {
         let discoveriesQuery = supabase
           .from('discoveries')
           .select('title, summary, knowledge_node_id')
-          .eq('user_id', userId)
+          .eq('user_id', effectiveUserId)
         
         if (!isGlobal) {
           discoveriesQuery = discoveriesQuery.eq('knowledge_node_id', queryNodeId)
@@ -357,7 +301,7 @@ export async function POST(request: Request) {
           supabase
             .from('learning_sessions')
             .select('id, theme, created_at')
-            .eq('user_id', userId)
+            .eq('user_id', effectiveUserId)
             .eq('module', 'english')
             .order('created_at', { ascending: false })
             .limit(2),
@@ -365,7 +309,7 @@ export async function POST(request: Request) {
           supabase
             .from('error_records')
             .select('id, original_text, corrected_text, error_type, error_pattern, severity, created_at')
-            .eq('user_id', userId)
+            .eq('user_id', effectiveUserId)
             .eq('noted_by_user', false)
         ])
 
@@ -1399,10 +1343,10 @@ ${conversationSoFar}
 
     // 每个语言模式追加统一的结构化输出格式指令
     let langEnforcementSuffix = isEnglishPref
-      ? '\n\n## OUTPUT LANGUAGE — ENGLISH ONLY\nYour entire output must be in English only. Zero Chinese characters.'
+      ? '\n\n## OUTPUT LANGUAGE — ENGLISH ONLY\nYour entire user-facing response must be in English only. Zero Chinese characters outside of machine control tags like [CORRECTED: ...], [HINT: ...], [RESOLVED: ...]. Machine control tags in square brackets are backend metadata and are exempt from the zero-Chinese rule.'
       : isBalancedPref
-      ? `\n\n## OUTPUT FORMAT — BALANCED\n${userMessage === 'I am ready to review.' ? 'Your response MUST follow this structure:\n[English greeting]\n(提示：用中文解释错题病因与改正思路) — a clear Chinese explanation in brackets\n[English rewrite challenge]' : 'Your response must include these elements (in order):\n[English greeting/conversation]\n(提示：中文语法提示) — a short Chinese hint in brackets\n[English challenge/question]'}${isReviewMode ? '\n[RESOLVED: ' + (targetErrorToReview ? targetErrorToReview.original_text : '') + '] — (CRITICAL: Only append this if the user successfully corrected the error (Stage 1) or correctly applied the rule under the new scenario (Stage 2))' : ''}\n\nYou MUST follow this order.`
-      : `\n\n## OUTPUT FORMAT — CHINESE\n${userMessage === 'I am ready to review.' ? 'Your response MUST follow this structure:\n[一句英文开场]\n【中文语法讲解】— 详细说明用户错题的病因与改正线索, at least 2-3 sentences\n（改写挑战）— in English' : 'Your response must use this structure:\n[一句英文开场]\n【中文语法讲解】— explain the grammar in Chinese 大白话, at least 2-3 sentences\n（挑战/问题）— in English'}${isReviewMode ? '\n[RESOLVED: ' + (targetErrorToReview ? targetErrorToReview.original_text : '') + '] — (CRITICAL: Only append this if the user successfully corrected the error (Stage 1) or correctly applied the rule under the new scenario (Stage 2))' : ''}\n\nYou MUST follow this order.`
+      ? `\n\n## OUTPUT FORMAT — BALANCED\n${isReviewMode ? 'CRITICAL REVIEW MODE INSTRUCTION: Do NOT reveal the correct English translation or exact answer in brackets! ONLY provide the Chinese scenario prompt for translation.\n[English greeting]\n[English translation challenge]' : (userMessage === 'I am ready to review.' ? 'Your response MUST follow this structure:\n[English greeting]\n(提示：用中文解释错题病因与改正思路) — a clear Chinese explanation in brackets\n[English rewrite challenge]' : 'Your response must include these elements (in order):\n[English greeting/conversation]\n(提示：中文语法提示) — a short Chinese hint in brackets\n[English challenge/question]')}${isReviewMode ? '\n[RESOLVED: ' + (targetErrorToReview ? targetErrorToReview.original_text : '') + '] — (CRITICAL: Only append this if the user successfully corrected the error (Stage 1) or correctly applied the rule under the new scenario (Stage 2))' : ''}\n\nYou MUST follow this order.`
+      : `\n\n## OUTPUT FORMAT — CHINESE\n${isReviewMode ? 'CRITICAL REVIEW MODE INSTRUCTION: Do NOT reveal the correct English translation or exact answer in brackets! ONLY provide the Chinese scenario prompt for translation.\n[一句英文开场]\n【中文翻译任务】— 请用英文翻译给出的全新场景句子' : (userMessage === 'I am ready to review.' ? 'Your response MUST follow this structure:\n[一句英文开场]\n【中文语法讲解】— 详细说明用户错题的病因与改正线索, at least 2-3 sentences\n（改写挑战）— in English' : 'Your response must use this structure:\n[一句英文开场]\n【中文语法讲解】— explain the grammar in Chinese 大白话, at least 2-3 sentences\n（挑战/问题）— in English')}${isReviewMode ? '\n[RESOLVED: ' + (targetErrorToReview ? targetErrorToReview.original_text : '') + '] — (CRITICAL: Only append this if the user successfully corrected the error (Stage 1) or correctly applied the rule under the new scenario (Stage 2))' : ''}\n\nYou MUST follow this order.`
 
     explanationPrefPrompt += langEnforcementSuffix
 
@@ -1413,6 +1357,8 @@ ${conversationSoFar}
 
     // 将系统提示(actionPrompt)作为隐藏指令合并到最后一条 user 消息中
     let finalUserContent = userMessage;
+    let createdReviewScenario = '';
+    let createdReviewChallenge: ReviewChallenge | null = null;
 
     // --- 5.5 结构化后台上下文注入 (已安全隔离，防御提示词注入和数据泄露) ---
     let finalSystemPromptWithContext = finalSystemPrompt;
@@ -1422,7 +1368,7 @@ ${conversationSoFar}
         regulation,
         targetErrorToReview,
         sessionHistory,
-        userId,
+        effectiveUserId,
         userContextPrompt,
         userWeaknesses,
         userNickname
@@ -1477,6 +1423,7 @@ Instructions:
     }
 
     let isStage0Passed = false
+    let isResolved = false
     let isLocalReviewResponse = false
     let localAiResponse = ''
 
@@ -1487,11 +1434,30 @@ Instructions:
       
       if (userMessage === 'I am ready to review.') {
         if (targetErrorStage === 1) {
-          const rawScenario = targetErrorToReview.review_scenario || '【新场景挑战】请用英文翻译以下句子：”我真的很喜欢学英语。”'
+          let rawScenario = targetErrorToReview.review_scenario || ''
+          const errKey = targetErrorToReview.error_type || 'expression-chinglish'
+          const challenges = LOCAL_TRANSLATION_CHALLENGES[errKey] || LOCAL_TRANSLATION_CHALLENGES['expression-chinglish']
+          const matched = findBestMatchingChallenge(corrected || orig, challenges, [], targetErrorToReview.id)
+          const persistedChallenge = getReviewChallenge(targetErrorToReview)
+          if (persistedChallenge) {
+            rawScenario = toLegacyReviewScenario(persistedChallenge)
+          }
+
+          // If rawScenario is empty or contains old static defaults like turn on light/basketball, override with a matched challenge
+          const isLegacyStatic = !persistedChallenge && (!rawScenario || /开灯|关灯|light|喜欢学英语|打篮球|basketball/i.test(rawScenario))
+          if (isLegacyStatic) {
+            rawScenario = `【新场景挑战】请用英文翻译以下句子：“${matched.cn}” | ${matched.en}`
+            await safeUpdateErrorRecord(supabase, targetErrorToReview.id, { review_scenario: rawScenario })
+          }
+
           // review_scenario 格式： “中文场景描述 | English answer”，只提取中文部分展示给用户
           const scenarioPartsForDisplay = rawScenario.split('|')
           const cnScenario = scenarioPartsForDisplay[0]?.trim() || rawScenario
-          const cleanScenario = cnScenario.replace(/【新场景挑战】请用英文翻译以下句子：|”|”/g, '')
+          const cleanScenario = cnScenario
+            .replace(/^【新场景挑战】\s*/, '')
+            .replace(/^请用英文翻译以下句子[:：]?\s*/, '')
+            .replace(/^[“”"'\s]+|[“”"'\s]+$/g, '')
+            .trim()
           localAiResponse = `你好！让我们针对你之前薄弱的语法点，进行全新场景的应用挑战。以下是你的挑战任务：
 
 1: **薄弱语法点**：**${typeName}**
@@ -1523,6 +1489,8 @@ ${skeleton}
       } else if (targetErrorStage === 0) {
         const clean = (s: string) => {
           let normalized = s.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+          normalized = normalized.replace(/\(.*?\)/g, '')
+          normalized = normalized.replace(/[\u4e00-\u9fa5]+/g, '')
           normalized = normalized.replace(/\bcoffee\s+shop\b/g, 'cafe')
           normalized = normalized.replace(/\bcell\s+phone\b/g, 'phone')
           normalized = normalized.replace(/\bmobile\s+phone\b/g, 'phone')
@@ -1532,6 +1500,24 @@ ${skeleton}
           normalized = normalized.replace(/\bswitch\s+off\b/g, 'turnoff')
           
           const synonymMap: Record<string, string> = {
+            'dont': 'do not',
+            'doesnt': 'does not',
+            'didnt': 'did not',
+            'isnt': 'is not',
+            'arent': 'are not',
+            'wasnt': 'was not',
+            'werent': 'were not',
+            'hasnt': 'has not',
+            'havent': 'have not',
+            'hadnt': 'had not',
+            'cant': 'cannot',
+            'wont': 'will not',
+            'wouldnt': 'would not',
+            'shouldnt': 'should not',
+            'couldnt': 'could not',
+            'im': 'i am',
+            'youre': 'you are',
+            'theyre': 'they are',
             'love': 'like',
             'enjoy': 'like',
             'study': 'learn',
@@ -1566,19 +1552,24 @@ ${skeleton}
         const union = new Set([...wordsAttempt, ...wordsCorrect]).size;
         let Jaccard = union === 0 ? 0 : (intersection / union);
         
-        // 智能安全防护：如果参考答案包含未翻译的中文，且用户写全了原答案中所有已存在的英文单词，则自动放行通过
-        const hasChineseInCorrect = /[\u4e00-\u9fa5]/.test(corrected)
-        if (hasChineseInCorrect && Jaccard < 0.75) {
-          const allEnglishMatched = wordsCorrect.every(w => setAttempt.has(w))
-          if (allEnglishMatched && wordsAttempt.length > wordsCorrect.length) {
-            Jaccard = 0.8;
-          }
+        // 精确匹配放行锁：用户去掉标点/大小写后与参考答案一致，直接 100% 通过
+        const userNormRaw = userMessage.toLowerCase().replace(/[^a-z0-9]/g, '').trim()
+        const correctNormRaw = corrected.toLowerCase().replace(/[^a-z0-9]/g, '').trim()
+        if (userNormRaw && correctNormRaw && (userNormRaw === correctNormRaw || wordsAttempt.join(' ') === wordsCorrect.join(' '))) {
+          Jaccard = 1.0;
         }
-        
-        console.log('[Local Review Eval Stage 0]', { Jaccard, wordsAttempt, wordsCorrect, hasChineseInCorrect })
+
+        // 拼写严格度检测：如果用户打错了单词，严禁放行！
+        const isStage0SpellingAccurate = checkWordSpellingAccuracy(wordsAttempt, wordsCorrect);
+        if (!isStage0SpellingAccurate && Jaccard < 0.98) {
+          console.log('[Stage 0 Eval] Spelling check failed! Blocking pass.', { wordsAttempt, wordsCorrect });
+          Jaccard = 0.5;
+        }
+
+        console.log('[Local Review Eval Stage 0]', { Jaccard, wordsAttempt, wordsCorrect, isStage0SpellingAccurate })
 
         // 备选正确表达放行：用户答案没有语法错误且与原句不同，即使与参考答案用词不同也通过
-        if (Jaccard < 0.75) {
+        if (Jaccard < 0.8) {
           const userDiag = diagnoseEnglishResponse(userMessage, [])
           const hasNoErrors = !userDiag || userDiag.errorsInResponse.length === 0
           const wordsOriginal = clean(orig)
@@ -1589,32 +1580,56 @@ ${skeleton}
           const origJaccard = origUnion === 0 ? 0 : (origIntersection / origUnion)
           const substantiallyChanged = origJaccard < 0.7
 
-          if (hasNoErrors && substantiallyChanged) {
+          if (hasNoErrors && substantiallyChanged && isStage0SpellingAccurate) {
             console.log('[Local Review Eval Stage 0] Alternative correct answer accepted:', { userMessage, Jaccard, origJaccard })
-            Jaccard = 0.8
+            Jaccard = 0.85
           }
         }
         
-        if (Jaccard >= 0.75) {
+        if (Jaccard >= 0.8) {
           isStage0Passed = true
+          isResolved = true
           
           let challengeCn = ''
           let challengeEn = ''
-          
-          const rawScenario = targetErrorToReview.review_scenario || ''
-          if (rawScenario.includes('|')) {
-            const parts = rawScenario.split('|')
-            challengeCn = parts[0].trim()
-            challengeEn = parts[1].trim()
-          } else {
-            // Fallback for old records without pipe
+          let isDynamicChallenge = false
+
+          // 优先尝试大模型实时动态定制全新场景考题（100% 动态千人千面，零重复死题）
+          try {
+            const provider = getCachedProvider()
+            const dynamicPrompt = `你是一位英语教育专家。用户刚刚纠正了错句：“${orig}” -> 正确表达：“${corrected}”（薄弱点：${typeName}）。
+请为用户实时出一条100%全新的【第二关场景翻译挑战考题】。
+要求：
+1. 考察语法点：${typeName}。题材需与原句的场景语境（如生活/社交/出行/娱乐）强相关。
+2. 格式严格限制为单行：中文翻译句子 | 标准英文答案 (例如：我昨天在影院看了一场精彩的电影。 | I watched a great movie at the cinema yesterday)
+3. 难度适中，句式地道，只输出这行文本，不要包含额外解释。`
+
+            const aiRes = await provider.chat({
+              systemPrompt: 'You generate high quality dynamic language coaching translation challenges in strict format.',
+              messages: [{ role: 'user', content: dynamicPrompt }],
+              temperature: 0.7
+            })
+
+            const aiText = (aiRes.content || '').trim()
+            if (aiText.includes('|')) {
+              const parts = aiText.split('|')
+              const rawCn = parts[0].trim().replace(/^【.*?】\s*/, '').replace(/^[“”"'\s]+|[“”"'\s]+$/g, '')
+              const rawEn = parts[1].trim()
+              if (rawCn && rawEn) {
+                challengeCn = `【新场景挑战】请用英文翻译以下句子：“${rawCn}”`
+                challengeEn = rawEn
+                isDynamicChallenge = true
+              }
+            }
+          } catch (e) {
+            console.error('[AI Dynamic Scenario Generation Failed, fallback to match]:', e)
+          }
+
+          // 兜底退回本地主题匹配算法
+          if (!challengeCn || !challengeEn) {
             const errKey = targetErrorToReview.error_type || 'expression-chinglish'
             const challenges = LOCAL_TRANSLATION_CHALLENGES[errKey] || LOCAL_TRANSLATION_CHALLENGES['expression-chinglish']
-            const isTestUser = userId && String(userId).startsWith('test')
-            const challenge = isTestUser 
-              ? challenges[0] 
-              : findBestMatchingChallenge(corrected, challenges)
-            
+            const challenge = findBestMatchingChallenge(corrected || orig, challenges, [], targetErrorToReview.id)
             challengeCn = `【新场景挑战】请用英文翻译以下句子：“${challenge.cn}”`
             challengeEn = challenge.en
           }
@@ -1623,20 +1638,40 @@ ${skeleton}
           // 注意：review_scenario 同时存储中文场景 | 英文答案（用 | 分隔），corrected_text 保留原始正确句不被覆写
           const newPattern = `${targetErrorToReview.error_pattern || ''}:stage-1`
           const reviewScenarioWithAnswer = `${challengeCn} | ${challengeEn}`
+          const reviewChallenge = createReviewChallenge(
+            challengeCn.replace(/^【新场景挑战】请用英文翻译以下句子：[“"]?/, '').replace(/[”"]?$/, '').trim(),
+            [challengeEn],
+            isDynamicChallenge ? 'dynamic' : 'local'
+          )
+          createdReviewScenario = reviewScenarioWithAnswer
+          createdReviewChallenge = reviewChallenge
           await safeUpdateErrorRecord(supabase, targetErrorToReview.id, {
             error_pattern: newPattern,
             review_scenario: reviewScenarioWithAnswer,
+            review_challenge: reviewChallenge,
           })
+
+          const cleanedChallengeCn = challengeCn
+            .replace(/^【新场景挑战】\s*/, '')
+            .replace(/^请用英文翻译以下句子[:：]?\s*/, '')
+            .replace(/^[“”"'\s]+|[“”"'\s]+$/g, '')
+            .trim()
+
+          const whyReason0 = getWhyExplanation(targetErrorToReview.error_type || 'expression-chinglish', corrected || orig)
 
           localAiResponse = `答对啦！成功通过第一关，进入第二关。
           
 🌟 **原句纠正参考**：
 "${corrected}"
 
+💡 **为什么要这样做？（底层机制与语法原理）**：
+${whyReason0}
+
 下面进入第二关，请挑战在全新场景下应用该语法点。
 
 👉 **【新场景挑战】**：
-${challengeCn.startsWith('【新场景挑战】') ? challengeCn.replace('【新场景挑战】', '') : `请将以下句子翻译为英文：\n“${challengeCn}”`}`
+请将以下句子翻译为英文：
+“${cleanedChallengeCn}”`
           isLocalReviewResponse = true
         } else {
           localAiResponse = generateStepByStepCritique(userMessage, corrected, targetErrorToReview.error_type || 'expression-chinglish', orig, typeName, false)
@@ -1645,6 +1680,8 @@ ${challengeCn.startsWith('【新场景挑战】') ? challengeCn.replace('【新�
       } else if (targetErrorStage === 1) {
         const clean = (s: string) => {
           let normalized = s.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+          normalized = normalized.replace(/\(.*?\)/g, '')
+          normalized = normalized.replace(/[\u4e00-\u9fa5]+/g, '')
           normalized = normalized.replace(/\bcoffee\s+shop\b/g, 'cafe')
           normalized = normalized.replace(/\bcell\s+phone\b/g, 'phone')
           normalized = normalized.replace(/\bmobile\s+phone\b/g, 'phone')
@@ -1654,6 +1691,24 @@ ${challengeCn.startsWith('【新场景挑战】') ? challengeCn.replace('【新�
           normalized = normalized.replace(/\bswitch\s+off\b/g, 'turnoff')
           
           const synonymMap: Record<string, string> = {
+            'dont': 'do not',
+            'doesnt': 'does not',
+            'didnt': 'did not',
+            'isnt': 'is not',
+            'arent': 'are not',
+            'wasnt': 'was not',
+            'werent': 'were not',
+            'hasnt': 'has not',
+            'havent': 'have not',
+            'hadnt': 'had not',
+            'cant': 'cannot',
+            'wont': 'will not',
+            'wouldnt': 'would not',
+            'shouldnt': 'should not',
+            'couldnt': 'could not',
+            'im': 'i am',
+            'youre': 'you are',
+            'theyre': 'they are',
             'love': 'like',
             'enjoy': 'like',
             'study': 'learn',
@@ -1680,17 +1735,17 @@ ${challengeCn.startsWith('【新场景挑战】') ? challengeCn.replace('【新�
         const wordsAttempt = clean(userMessage)
 
         // Stage 1 评估：从 review_scenario 中提取挑战的正确答案（格式："中文场景 | English answer"）
-        // 不再依赖 corrected_text（corrected_text 保留原始纠错结果，不被挑战答案覆写）
-        const scenarioParts = (targetErrorToReview.review_scenario || '').split('|')
-        const challengeAnswer = scenarioParts[1]?.trim() || corrected
-        let correctOptions = [challengeAnswer]
         const errKey = targetErrorToReview.error_type || 'expression-chinglish'
         const challenges = LOCAL_TRANSLATION_CHALLENGES[errKey] || LOCAL_TRANSLATION_CHALLENGES['expression-chinglish']
-        const matchingChallenge = challenges.find(c => c.en === challengeAnswer || (targetErrorToReview.review_scenario && targetErrorToReview.review_scenario.includes(c.cn)))
-        if (matchingChallenge) {
-          if (matchingChallenge.alternatives) {
-            correctOptions.push(...matchingChallenge.alternatives)
-          }
+        const matched = findBestMatchingChallenge(corrected || orig, challenges, [], targetErrorToReview.id)
+
+        const reviewChallengeData = getReviewChallenge(targetErrorToReview)
+        const challengeAnswer = reviewChallengeData?.reference_answers[0] || matched.en
+        let correctOptions = reviewChallengeData?.reference_answers.length
+          ? [...reviewChallengeData.reference_answers]
+          : [challengeAnswer]
+        if (matched.alternatives) {
+          correctOptions.push(...matched.alternatives)
         }
 
         let maxJaccard = 0
@@ -1705,7 +1760,22 @@ ${challengeCn.startsWith('【新场景挑战】') ? challengeCn.replace('【新�
             if (setCorrect.has(w)) intersection++
           }
           const union = new Set([...wordsAttempt, ...wordsCorrect]).size
-          const Jaccard = union === 0 ? 0 : (intersection / union)
+          let Jaccard = union === 0 ? 0 : (intersection / union)
+          
+          // 精确匹配放行锁：用户去掉标点/大小写后与挑战答案一致，直接 100% 通过
+          const userNormRaw = userMessage.toLowerCase().replace(/[^a-z0-9]/g, '').trim()
+          const optionNormRaw = option.toLowerCase().replace(/[^a-z0-9]/g, '').trim()
+          if (userNormRaw && optionNormRaw && (userNormRaw === optionNormRaw || wordsAttempt.join(' ') === wordsCorrect.join(' '))) {
+            Jaccard = 1.0;
+          }
+
+          // 拼写严密性核查：检测是否有拼错打错的单词
+          const isStage1SpellingAccurate = checkWordSpellingAccuracy(wordsAttempt, wordsCorrect)
+          if (!isStage1SpellingAccurate && Jaccard < 0.98) {
+            console.log('[Stage 1 Eval] Spelling check failed for option!', { wordsAttempt, wordsCorrect })
+            Jaccard = 0.5;
+          }
+
           if (Jaccard > maxJaccard) {
             maxJaccard = Jaccard
             bestOption = option
@@ -1714,27 +1784,74 @@ ${challengeCn.startsWith('【新场景挑战】') ? challengeCn.replace('【新�
 
         console.log('[Local Review Eval Stage 1]', { maxJaccard, bestOption, correctOptions, wordsAttempt })
         
-        if (maxJaccard >= 0.75) {
-          // 第二关通过，直接将其消除
-          const { error: updateErr } = await safeUpdateErrorRecord(supabase, targetErrorToReview.id, { noted_by_user: true })
+        if (maxJaccard >= 0.8) {
+          // 第二关通过：提升掌握度，计算 1天、3天、7天 间隔复习时间
+          const currentMastery = typeof targetErrorToReview.mastery_level === 'number' ? targetErrorToReview.mastery_level : 0
+          const newMastery = currentMastery + 1
+          let isFullyMastered = false
+          let daysToNextReview = 1
+
+          if (newMastery === 1) {
+            daysToNextReview = 1 // 1 天后复习
+          } else if (newMastery === 2) {
+            daysToNextReview = 3 // 3 天后复习
+          } else if (newMastery >= 3) {
+            daysToNextReview = 7 // 7 天后彻底归档
+            isFullyMastered = true
+          }
+
+          const nextReviewAt = new Date(Date.now() + daysToNextReview * 24 * 60 * 60 * 1000).toISOString()
+          const updates: any = {
+            mastery_level: newMastery,
+            next_review_at: nextReviewAt,
+            last_reviewed_at: new Date().toISOString(),
+            noted_by_user: isFullyMastered,
+          }
+
+          if (!isFullyMastered) {
+            // 重置 stage 标记，使下一次复习（1天/3天/7天后）重新从 Stage 0 开始并在全新场景下测试
+            const basePattern = (targetErrorToReview.error_pattern || '').replace(/:stage-1$/, '')
+            updates.error_pattern = basePattern
+            updates.review_challenge = null
+          }
+
+          const { error: updateErr } = await safeUpdateErrorRecord(supabase, targetErrorToReview.id, updates)
           if (updateErr) {
             console.error('[Error Records Update Failed]:', updateErr)
             throw new Error(`Database update failed: ${updateErr.message}`)
           }
+          isResolved = true
           
+          const whyReason1 = getWhyExplanation(targetErrorToReview.error_type || 'expression-chinglish', bestOption || corrected)
+
+          const masteryStatusText = isFullyMastered
+            ? '恭喜！你已连续通过 1天、3天、7天 三重间隔复习验证，该语法薄弱点已彻底攻克并消除归档！'
+            : `答对啦！掌握度提升至 ${newMastery}/3 级！将在 ${daysToNextReview} 天后在全新语境下为你推送下一次间隔复习。`
+
           localAiResponse = `太棒了！你的翻译非常正确。
 
 🌟 **标准地道英文参考**：
 "${bestOption}"
 
-恭喜！你已完全攻克了这一语法薄弱点！
+💡 **为什么要这样做？（底层机制与语法原理）**：
+${whyReason1}
+
+📈 **间隔复习进展**：
+${masteryStatusText}
 
 [RESOLVED: ${orig}]`
           isLocalReviewResponse = true
         } else {
           // Stage 1 失败时：用 challengeAnswer（挑战答案）而不是 corrected（原始纠错句）做对比
-          // targetText 只传中文场景部分，不暴露英文答案
-          const cnScenarioForError = (targetErrorToReview.review_scenario || '').split('|')[0]?.trim() || '请用正确表达回答'
+          // 重置/降低掌握度，并确保其留在当前复习任务中
+          const currentMastery = typeof targetErrorToReview.mastery_level === 'number' ? targetErrorToReview.mastery_level : 0
+          const demotedMastery = Math.max(0, currentMastery - 1)
+          await safeUpdateErrorRecord(supabase, targetErrorToReview.id, {
+            mastery_level: demotedMastery,
+            next_review_at: new Date().toISOString(),
+          })
+
+          const cnScenarioForError = reviewChallengeData?.prompt_cn || '请用正确表达回答'
           localAiResponse = generateStepByStepCritique(userMessage, challengeAnswer, targetErrorToReview.error_type || 'expression-chinglish', cnScenarioForError, typeName, true)
           isLocalReviewResponse = true
         }
@@ -1756,22 +1873,31 @@ ${challengeCn.startsWith('【新场景挑战】') ? challengeCn.replace('【新�
         dynamicTemperature = 0.95
       }
 
-      const response = await provider.chat({
-        systemPrompt: finalSystemPromptWithContext,
-        messages: [
-          ...sessionHistory.slice(-6).map(m => ({
-            role: m.role as 'user' | 'assistant',
-            content: m.content,
-          })),
-          { role: 'user', content: finalUserContent },
-        ],
-        imageUrls,
-        maxTokens: 800,
-        temperature: dynamicTemperature,
-      })
-      aiResponse = response.content
-      // 成功调用 DeepSeek API 后，递增当日用量
-      await incrementUsage(effectiveUserId)
+      try {
+        const response = await provider.chat({
+          systemPrompt: finalSystemPromptWithContext,
+          messages: [
+            ...sessionHistory.slice(-6).map(m => ({
+              role: m.role as 'user' | 'assistant',
+              content: m.content,
+            })),
+            { role: 'user', content: finalUserContent },
+          ],
+          imageUrls,
+          maxTokens: 800,
+          temperature: dynamicTemperature,
+        })
+        aiResponse = response.content
+        // 成功调用 DeepSeek API 后，递增当日用量
+        await incrementUsage(effectiveUserId)
+      } catch (chatApiErr: any) {
+        console.error('[AI Chat API Error - Falling back to Mock]:', chatApiErr)
+        const fallbackRes = await mockAdapter.chat({
+          systemPrompt: finalSystemPromptWithContext,
+          messages: [{ role: 'user', content: finalUserContent }],
+        })
+        aiResponse = fallbackRes.content
+      }
     }
 
     // --- 7. 解析回复与挑战任务 ---
@@ -1779,7 +1905,6 @@ ${challengeCn.startsWith('【新场景挑战】') ? challengeCn.replace('【新�
     let challengeInstruction = ''
     let isTask = false
     let taskId = ''
-    let isResolved = false
     let resolvedText: string | undefined = undefined
     let masteredWeakness: string | undefined = undefined
 
@@ -1806,35 +1931,43 @@ ${challengeCn.startsWith('【新场景挑战】') ? challengeCn.replace('【新�
         cleanedAiResponse = cleanedAiResponse.replace(/\[SCENARIO:\s*[\s\S]*?\]/gi, '').trim()
       }
 
-      // Extract MEMORY tag
+      // Extract MEMORY tag and merge it with deterministic server-side memory facts.
       const memoryMatch = cleanedAiResponse.match(/\[MEMORY:\s*([\s\S]*?)\]/i)
+      let llmMemoryFacts: Record<string, string> = {}
       if (memoryMatch) {
         const extractedMemoryText = memoryMatch[1].trim()
         cleanedAiResponse = cleanedAiResponse.replace(/\[MEMORY:\s*[\s\S]*?\]/gi, '').trim()
-        
-        if (sessionUserId && !sessionUserId.startsWith('anon_')) {
-          try {
-            const updateObj = JSON.parse(extractedMemoryText)
-            const newMemoryKv = { ...memoryKv }
-            const now = Date.now()
-            for (const [k, v] of Object.entries(updateObj)) {
-              newMemoryKv[k] = { val: v, t: now }
-            }
-            
-            // Asynchronously update profile with upsert
-            supabase
-              .from('english_learner_profiles')
-              .upsert(
-                { user_id: sessionUserId, learning_context_kv: newMemoryKv, updated_at: new Date().toISOString() },
-                { onConflict: 'user_id' }
-              )
-              .then(({ error }) => {
-                if (error) console.error('Failed to update learner memory:', error)
-                else console.log('[learner memory updated with decay timestamps]', newMemoryKv)
-              })
-          } catch (e) {
-            console.warn('Failed to parse MEMORY json block:', e)
+        llmMemoryFacts = parseLlmMemoryJson(extractedMemoryText)
+        if (Object.keys(llmMemoryFacts).length === 0) {
+          console.warn('Ignored empty or invalid MEMORY json block')
+        }
+      }
+
+      const deterministicMemoryFacts = !isInitSignal && !isReviewMode
+        ? extractDeterministicMemory(processedUserMessage)
+        : {}
+      const hasMemoryUpdate = Object.keys(llmMemoryFacts).length > 0 || Object.keys(deterministicMemoryFacts).length > 0
+
+      if (sessionUserId && hasMemoryUpdate) {
+        try {
+          const now = Date.now()
+          let newMemoryKv = mergeMemoryFacts(memoryKv, llmMemoryFacts, 'llm', now)
+          newMemoryKv = mergeMemoryFacts(newMemoryKv, deterministicMemoryFacts, 'deterministic', now)
+
+          const { error } = await supabase
+            .from('english_learner_profiles')
+            .upsert(
+              { user_id: sessionUserId, learning_context_kv: newMemoryKv, updated_at: new Date().toISOString() },
+              { onConflict: 'user_id' }
+            )
+          if (error) {
+            console.error('Failed to update learner memory:', error)
+          } else {
+            memoryKv = newMemoryKv
+            console.log('[learner memory updated]', Object.keys({ ...llmMemoryFacts, ...deterministicMemoryFacts }))
           }
+        } catch (e) {
+          console.warn('Failed to update learner memory:', e)
         }
       }
     }
@@ -1897,6 +2030,11 @@ ${challengeCn.startsWith('【新场景挑战】') ? challengeCn.replace('【新�
         try {
           if (!targetErrorToReview) {
             console.warn('[RESOLVED] targetErrorToReview is null, skipping UPDATE')
+          } else if (isReviewMode) {
+            // Review Mode 的归档由本地 mastery_level 状态机决定：
+            // L1 -> 1 天后复习，L2 -> 3 天后复习，L3 才 noted_by_user=true。
+            // 不允许通用 RESOLVED 解析把未满 L3 的错题提前消灭。
+            console.log('[RESOLVED] Review Mode detected; skip generic noted_by_user update.')
           } else {
             // 本地逻辑直接将该错句完全攻克，打上 noted_by_user 标记
             const { error: updateErr } = await safeUpdateErrorRecord(supabase, targetErrorToReview.id, { noted_by_user: true })
@@ -1965,29 +2103,38 @@ ${challengeCn.startsWith('【新场景挑战】') ? challengeCn.replace('【新�
     const lowercaseUserMsg = userMessage.trim().toLowerCase();
     const commonGreetings = ['hi', 'hello', 'hey', 'hallo', 'yes', 'ok', 'no', 'thanks', 'thank you', 'bye', 'goodbye', '[init_free_conversation]', 'i am ready to review.'];
     const isSingleWordOrGreeting = userWords.length <= 1 || commonGreetings.includes(lowercaseUserMsg);
+    const firstDetectedError = englishDiag?.errorsInResponse?.[0] ?? null
+    const fallbackCorrectedText = firstDetectedError
+      ? (
+          computeTargetFix({ ...firstDetectedError, originalText: userMessage }) ||
+          computeTargetFix(firstDetectedError)
+        )
+      : null
+    const normalizedCorrectedText = extractedCorrectedText || fallbackCorrectedText
 
     // --- 8.5 记录英语错误（带有提取到的 corrected_text） ---
     if (!isReviewMode && !isSingleWordOrGreeting && isEnglish && englishDiag && englishDiag.errorsInResponse.length > 0) {
       try {
-        const isTest = userId && String(userId).startsWith('test')
         const errorInserts = englishDiag.errorsInResponse.map(e => {
           const cleanText = e.originalText.replace(/^\.\.\.|\.\.\.$/g, '').trim() || userMessage
           
-          const defaultChallenge = (LOCAL_TRANSLATION_CHALLENGES[e.errorType] || LOCAL_TRANSLATION_CHALLENGES['expression-chinglish'])[0]
-          const scenarioText = isTest
-            ? `【新场景挑战】请用英文翻译以下句子：“${defaultChallenge.cn}” | ${defaultChallenge.en}`
-            : (extractedScenarioText ? `【新场景挑战】请用英文翻译以下句子：“${extractedScenarioText.split('|')[0].trim()}” | ${extractedScenarioText.split('|')[1].trim()}` : `【新场景挑战】请用英文翻译以下句子：“${defaultChallenge.cn}” | ${defaultChallenge.en}`)
+          const errChallenges = LOCAL_TRANSLATION_CHALLENGES[e.errorType] || LOCAL_TRANSLATION_CHALLENGES['expression-chinglish']
+          const matchedChallenge = findBestMatchingChallenge(normalizedCorrectedText || userMessage, errChallenges, [], userMessage)
+          const scenarioText = (extractedScenarioText && extractedScenarioText.includes('|'))
+            ? `【新场景挑战】请用英文翻译以下句子：“${extractedScenarioText.split('|')[0].trim()}” | ${extractedScenarioText.split('|')[1].trim()}`
+            : `【新场景挑战】请用英文翻译以下句子：“${matchedChallenge.cn}” | ${matchedChallenge.en}`
 
           return {
-            user_id: userId,
+            user_id: effectiveUserId,
             session_id: sessionId,
-            original_text: cleanText,
-            corrected_text: extractedCorrectedText || null,
+            original_text: userMessage,
+            corrected_text: normalizedCorrectedText || cleanText,
             error_type: e.errorType,
             error_pattern: e.errorType,
             severity: e.severity,
-            explanation: `"${cleanText}" 有个${e.errorType}类错误。正确说法是"${extractedCorrectedText || '...'}"。试着多用几次，你会自然掌握。`,
+            explanation: `"${userMessage}" 有个${e.errorType}类错误。正确说法是"${normalizedCorrectedText || '...'}"。试着多用几次，你会自然掌握。`,
             review_scenario: scenarioText,
+            review_challenge: parseLegacyReviewScenario(scenarioText),
           }
         })
         const { error: insertErr } = await safeInsertErrorRecords(supabase, errorInserts)
@@ -1997,27 +2144,28 @@ ${challengeCn.startsWith('【新场景挑战】') ? challengeCn.replace('【新�
       } catch (dbErr) {
         console.error('[Error Records Insertion Failed]:', dbErr)
       }
-    } else if (!isReviewMode && !isSingleWordOrGreeting && isEnglish && extractedCorrectedText) {
+    } else if (!isReviewMode && !isSingleWordOrGreeting && isEnglish && normalizedCorrectedText) {
       // LLM detected an error (via [CORRECTED:] tag) that regex engine missed
       const norm = (s: string) => s.replace(/[.!?，。？！…\s]+$/g, '').toLowerCase().trim()
-      if (norm(extractedCorrectedText) !== norm(userMessage)) {
+      if (norm(normalizedCorrectedText) !== norm(userMessage)) {
         try {
-          const isTest = userId && String(userId).startsWith('test')
-          const defaultChallenge = LOCAL_TRANSLATION_CHALLENGES['expression-chinglish'][0]
-          const scenarioText = isTest
-            ? `【新场景挑战】请用英文翻译以下句子：“${defaultChallenge.cn}” | ${defaultChallenge.en}`
-            : (extractedScenarioText ? `【新场景挑战】请用英文翻译以下句子：“${extractedScenarioText.split('|')[0].trim()}” | ${extractedScenarioText.split('|')[1].trim()}` : `【新场景挑战】请用英文翻译以下句子：“${defaultChallenge.cn}” | ${defaultChallenge.en}`)
+          const errChallenges = LOCAL_TRANSLATION_CHALLENGES['expression-chinglish']
+          const matchedChallenge = findBestMatchingChallenge(normalizedCorrectedText, errChallenges, [], userMessage)
+          const scenarioText = (extractedScenarioText && extractedScenarioText.includes('|'))
+            ? `【新场景挑战】请用英文翻译以下句子：“${extractedScenarioText.split('|')[0].trim()}” | ${extractedScenarioText.split('|')[1].trim()}`
+            : `【新场景挑战】请用英文翻译以下句子：“${matchedChallenge.cn}” | ${matchedChallenge.en}`
 
           const { error: insertErr } = await safeInsertErrorRecord(supabase, {
-            user_id: userId,
+            user_id: effectiveUserId,
             session_id: sessionId,
             original_text: userMessage,
-            corrected_text: extractedCorrectedText,
+            corrected_text: normalizedCorrectedText,
             error_type: 'expression-chinglish',
             error_pattern: 'expression-chinglish',
             severity: 'moderate',
-            explanation: `"${userMessage}" 表达不够地道。更自然的说法是"${extractedCorrectedText}"。英语母语者通常会这样说。`,
+            explanation: `"${userMessage}" 表达不够地道。更自然的说法是"${normalizedCorrectedText}"。英语母语者通常会这样说。`,
             review_scenario: scenarioText,
+            review_challenge: parseLegacyReviewScenario(scenarioText),
           })
           if (insertErr) {
             console.error('[Error Records LLM Fallback Failed]:', insertErr)
@@ -2037,9 +2185,9 @@ ${challengeCn.startsWith('【新场景挑战】') ? challengeCn.replace('【新�
 
     // --- 8.6 为错误创建星图发现记录（点亮星座节点） ---
     const hadError = !isReviewMode && !isSingleWordOrGreeting && ((isEnglish && englishDiag && englishDiag.errorsInResponse.length > 0) ||
-      (isEnglish && extractedCorrectedText && (() => {
+      (isEnglish && normalizedCorrectedText && (() => {
         const norm = (s: string) => s.replace(/[.!?，。？！…\s]+$/g, '').toLowerCase().trim()
-        return norm(extractedCorrectedText) !== norm(userMessage)
+        return norm(normalizedCorrectedText) !== norm(userMessage)
       })()))
     if (hadError && activeNodeId) {
       try {
@@ -2047,7 +2195,7 @@ ${challengeCn.startsWith('【新场景挑战】') ? challengeCn.replace('【新�
         await supabase.from('discoveries').insert({
           id: uuidv4(),
           session_id: sessionId,
-          user_id: userId || 'anonymous',
+          user_id: effectiveUserId,
           title: `发现错误模式：${getFriendlyErrorName(errorType)}`,
           summary: `你在"${activeNodeId}"的练习中出现了${getFriendlyErrorName(errorType)}相关的语法问题。已记录到错题本，可在「温习」页进行针对性强化。`,
           tags: [errorType, activeNodeId],
@@ -2072,22 +2220,24 @@ ${challengeCn.startsWith('【新场景挑战】') ? challengeCn.replace('【新�
 
     // --- 10. 返回 ---
     // 优先使用 AI 的 [CORRECTED:] 标签（LLM 比规则引擎更准确）
-    const firstDetectedError = englishDiag?.errorsInResponse?.[0] ?? null
-
     return NextResponse.json({
       success: true,
       showLangSelector,
+      isResolved,
+      resolvedStage: isStage0Passed ? 1 : (isResolved ? 2 : undefined),
+      newReviewScenario: isStage0Passed ? createdReviewScenario : undefined,
+      newReviewChallenge: isStage0Passed ? createdReviewChallenge : undefined,
       weaknessProfile: weaknessProfileItems,
       targetErrorType: targetErrorTypeFriendly || undefined,
       userWeaknesses: userWeaknesses.length > 0 ? userWeaknesses : undefined,
       masteredWeakness,
       // 前端纠错展示数据：correctedText 与用户原句不同（忽略尾标点）才算有错
-      detectedError: extractedCorrectedText && (() => {
+      detectedError: normalizedCorrectedText && (() => {
         const norm = (s: string) => s.replace(/[.!?，。？！…\s]+$/g, '').toLowerCase().trim()
-        return norm(extractedCorrectedText) !== norm(userMessage)
+        return norm(normalizedCorrectedText) !== norm(userMessage)
       })() ? {
         errorType: firstDetectedError?.errorType || 'expression-chinglish',
-        correctedText: extractedCorrectedText,
+        correctedText: normalizedCorrectedText,
         hintText: extractedHintText || undefined,
       } : null,
       message: {
@@ -2103,11 +2253,7 @@ ${challengeCn.startsWith('【新场景挑战】') ? challengeCn.replace('【新�
       questionIndex: (questionIndex || 1) + 1,
       phase: isTask && !isEnglish ? 'reshoot_task' : phase || 'first_round',
       isAssessmentCompleted: activeIsAssessment && assistantMsgCount >= 4,
-      isResolved: isResolved || isStage0Passed,
       resolvedText,
-      resolvedStage: isReviewMode 
-        ? (isStage0Passed ? 1 : (isResolved ? 2 : undefined)) 
-        : (isResolved ? (targetErrorStage + 1) : undefined),
       reviewStage: isReviewMode 
         ? (isStage0Passed ? 1 : 2) 
         : (targetErrorStage + 1),
@@ -2136,8 +2282,8 @@ async function safeInsertErrorRecord(supabase: any, record: any) {
     .select();
   
   if (error && (error.message.includes('column') || error.message.includes('schema cache'))) {
-    console.warn('[Supabase] Column error during insert, retrying without explanation/review_scenario...');
-    const { explanation, review_scenario, ...cleanRecord } = record;
+    console.warn('[Supabase] Column error during insert, retrying without explanation/review_scenario/review_challenge/mastery fields...');
+    const { explanation, review_scenario, review_challenge, mastery_level, next_review_at, last_reviewed_at, ...cleanRecord } = record;
     return await supabase
       .from('error_records')
       .insert(cleanRecord)
@@ -2153,9 +2299,9 @@ async function safeInsertErrorRecords(supabase: any, records: any[]) {
     .select();
   
   if (error && (error.message.includes('column') || error.message.includes('schema cache'))) {
-    console.warn('[Supabase] Column error during batch insert, retrying without explanation/review_scenario...');
+    console.warn('[Supabase] Column error during batch insert, retrying without explanation/review_scenario/review_challenge/mastery fields...');
     const cleanRecords = records.map(r => {
-      const { explanation, review_scenario, ...clean } = r;
+      const { explanation, review_scenario, review_challenge, mastery_level, next_review_at, last_reviewed_at, ...clean } = r;
       return clean;
     });
     return await supabase
@@ -2174,8 +2320,8 @@ async function safeUpdateErrorRecord(supabase: any, recordId: string, updates: a
     .select();
   
   if (error && (error.message.includes('column') || error.message.includes('schema cache'))) {
-    console.warn('[Supabase] Column error during update, retrying without explanation/review_scenario...');
-    const { explanation, review_scenario, ...cleanUpdates } = updates;
+    console.warn('[Supabase] Column error during update, retrying without explanation/review_scenario/review_challenge/mastery fields...');
+    const { explanation, review_scenario, review_challenge, mastery_level, next_review_at, last_reviewed_at, ...cleanUpdates } = updates;
     return await supabase
       .from('error_records')
       .update(cleanUpdates)
@@ -2183,6 +2329,50 @@ async function safeUpdateErrorRecord(supabase: any, recordId: string, updates: a
       .select();
   }
   return { data, error };
+}
+
+async function selectErrorRecordById(supabase: any, recordId: string) {
+  const fullColumns = 'id, original_text, corrected_text, error_type, error_pattern, severity, created_at, review_scenario, review_challenge, mastery_level, next_review_at, last_reviewed_at'
+  const fallbackColumns = 'id, original_text, corrected_text, error_type, error_pattern, severity, created_at'
+
+  const full = await supabase
+    .from('error_records')
+    .select(fullColumns)
+    .eq('id', recordId)
+    .maybeSingle()
+
+  if (full.error && (full.error.message.includes('column') || full.error.message.includes('schema cache'))) {
+    console.warn('[Supabase] Column error during error record select, retrying with base fields...')
+    return await supabase
+      .from('error_records')
+      .select(fallbackColumns)
+      .eq('id', recordId)
+      .maybeSingle()
+  }
+
+  return full
+}
+
+async function selectActiveErrorRecords(supabase: any, userId: string) {
+  const fullColumns = 'id, original_text, corrected_text, error_type, error_pattern, severity, created_at, review_scenario, review_challenge, mastery_level, next_review_at, last_reviewed_at'
+  const fallbackColumns = 'id, original_text, corrected_text, error_type, error_pattern, severity, created_at'
+
+  const full = await supabase
+    .from('error_records')
+    .select(fullColumns)
+    .eq('user_id', userId)
+    .eq('noted_by_user', false)
+
+  if (full.error && (full.error.message.includes('column') || full.error.message.includes('schema cache'))) {
+    console.warn('[Supabase] Column error during active errors select, retrying with base fields...')
+    return await supabase
+      .from('error_records')
+      .select(fallbackColumns)
+      .eq('user_id', userId)
+      .eq('noted_by_user', false)
+  }
+
+  return full
 }
 
 // ============================================================
@@ -2263,27 +2453,28 @@ function selectTargetErrorSpacedRepetition(errors: any[]): any {
     const isStage1 = (err.error_pattern || '').endsWith(':stage-1')
     const stageWeight = isStage1 ? 0 : 30
 
-    // 3. 遗忘曲线时间因子 (Created Age)
+    // 3. 间隔复习到期权重 (Spaced Repetition Due Date)
+    const nextReviewAt = err.next_review_at ? new Date(err.next_review_at).getTime() : 0
+    const isDue = !err.next_review_at || now >= nextReviewAt
+    const dueBonus = isDue ? 200 : -100
+
+    // 4. 遗忘曲线时间因子 (Created Age)
     const createdAt = new Date(err.created_at).getTime()
     const hoursSinceCreation = (now - createdAt) / (1000 * 60 * 60)
     
     let timeFactor = 1.0
     if (hoursSinceCreation < 0.2) {
-      // 12分钟内刚创造的：短期记忆中，进行冷却，降低打扰
       timeFactor = 0.4
     } else if (hoursSinceCreation < 24) {
-      // 12分钟-24小时内：最适合第一次复习，大幅提升权重
       timeFactor = 1.6
     } else if (hoursSinceCreation < 72) {
-      // 1-3天内：记忆衰退期，权重提升
       timeFactor = 1.3
     } else {
-      // 3天以上：更旧的错题，保持正常权重
       timeFactor = 1.0
     }
 
-    // 4. 最终打分 + 随机扰动 (0.8 - 1.2)，防止每次都考同一个错题导致死锁
-    const baseScore = (severityWeight + stageWeight) * timeFactor
+    // 5. 最终打分 + 随机扰动 (0.8 - 1.2)，防止死锁
+    const baseScore = (severityWeight + stageWeight + dueBonus) * timeFactor
     const randomJitter = Math.random() * 0.4 + 0.8
     const finalScore = baseScore * randomJitter
 
@@ -2363,6 +2554,7 @@ You must output exactly a JSON object in this format (or {"errors": []} if no er
             severity: e.severity || 'minor',
             explanation: `"${cleanText}" 有个${type}类错误。正确说法是"${e.correctedText || '...'}"。试着多用几次，你会自然掌握。`,
             review_scenario: scenarioText,
+            review_challenge: parseLegacyReviewScenario(scenarioText),
             created_at: new Date().toISOString(),
           }
         })
