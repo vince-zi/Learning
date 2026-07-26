@@ -5,6 +5,7 @@
 
 import { NextResponse } from 'next/server'
 import { getServerClient } from '@/lib/db/supabase-server'
+import { getRequestUserId, requireSessionOwner } from '@/lib/server/session-auth'
 
 export async function PATCH(
   request: Request,
@@ -13,9 +14,13 @@ export async function PATCH(
   try {
     const { id: sessionId } = await params
     const body = await request.json()
-    const { status, current_round, completed_at, theme } = body
+    const { status, current_round, completed_at, theme, userId } = body
 
     const supabase = getServerClient()
+    const auth = await requireSessionOwner(supabase, sessionId, getRequestUserId(request, userId))
+    if (!auth.ok) {
+      return auth.response
+    }
 
     const updates: any = {}
     if (status !== undefined) updates.status = status
@@ -69,11 +74,16 @@ export async function DELETE(
   request: Request,
   { params }: { params: Promise<{ id: string }> }
 ) {
-  try {
-    const { id: sessionId } = await params
-    const supabase = getServerClient()
-    const { error } = await supabase
-      .from('learning_sessions')
+    try {
+      const { id: sessionId } = await params
+      const supabase = getServerClient()
+      const auth = await requireSessionOwner(supabase, sessionId, getRequestUserId(request))
+      if (!auth.ok) {
+        return auth.response
+      }
+
+      const { error } = await supabase
+        .from('learning_sessions')
       .delete()
       .eq('id', sessionId)
 

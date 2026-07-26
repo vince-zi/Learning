@@ -7,6 +7,7 @@ import { NextResponse } from 'next/server'
 import { getServerClient } from '@/lib/db/supabase-server'
 import { v4 as uuidv4 } from 'uuid'
 import { getCachedProvider } from '@/interface/ai/provider-factory'
+import { getRequestUserId, requireSessionOwner } from '@/lib/server/session-auth'
 
 // 错题类型与发现模板映射
 const ERROR_TYPE_MAP: Record<string, { title: string; summary: string; tags: string[]; knowledgeNodeId: string }> = {
@@ -122,6 +123,11 @@ export async function POST(request: Request) {
 
     const isEnglish = module === 'english'
     const supabase = getServerClient()
+    const auth = await requireSessionOwner(supabase, sessionId, getRequestUserId(request, userId))
+    if (!auth.ok) {
+      return auth.response
+    }
+    const effectiveUserId = auth.userId
 
     // 1. 并行读取数据（包括当前会话的消息、照片，以及用户历史画像和错句记录）
     const [messagesRes, photosRes, profileRes, errorsRes] = await Promise.all([
@@ -135,11 +141,11 @@ export async function POST(request: Request) {
         .select('*')
         .eq('session_id', sessionId)
         .order('upload_order', { ascending: true }),
-      (isEnglish && userId && userId !== 'anonymous')
-        ? supabase.from('english_learner_profiles').select('*').eq('user_id', userId).maybeSingle()
+      (isEnglish && effectiveUserId !== 'anonymous')
+        ? supabase.from('english_learner_profiles').select('*').eq('user_id', effectiveUserId).maybeSingle()
         : Promise.resolve({ data: null }),
-      (isEnglish && userId && userId !== 'anonymous')
-        ? supabase.from('error_records').select('session_id, original_text, corrected_text, error_type, noted_by_user').eq('user_id', userId)
+      (isEnglish && effectiveUserId !== 'anonymous')
+        ? supabase.from('error_records').select('session_id, original_text, corrected_text, error_type, noted_by_user').eq('user_id', effectiveUserId)
         : Promise.resolve({ data: null }),
     ])
 
@@ -238,7 +244,7 @@ ${formattedHistory}
 
     // 3. 本地启发式计算“英语能力画像评估” (0ms LLM 延迟)
     let profilePromise: PromiseLike<any> = Promise.resolve()
-    if (isEnglish && userId && userId !== 'anonymous') {
+    if (isEnglish && effectiveUserId !== 'anonymous') {
       const unsolvedErrors = allErrors.filter((e: any) => !e.noted_by_user)
       const solvedErrors = allErrors.filter((e: any) => e.noted_by_user)
 
@@ -267,7 +273,7 @@ ${formattedHistory}
       profilePromise = supabase
         .from('english_learner_profiles')
         .upsert({
-          user_id: userId,
+          user_id: effectiveUserId,
           cefr_level: cefrLevel,
           known_vocabulary_size: vocabularySize,
           strengths,
@@ -289,7 +295,7 @@ ${formattedHistory}
       .insert({
         id: discoveryId,
         session_id: sessionId,
-        user_id: userId || 'anonymous',
+        user_id: effectiveUserId,
         title: cardData.title,
         summary: cardData.summary,
         photo_urls: [beforePhotoUrl, afterPhotoUrl].filter(Boolean) as string[],

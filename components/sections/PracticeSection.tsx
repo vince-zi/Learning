@@ -529,7 +529,12 @@ export function PracticeSection() {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 8000);
 
-    fetch(`/api/sessions/${sessId}/messages`, { signal: controller.signal })
+    const userId = getUserId();
+    const messagesUrl = userId
+      ? `/api/sessions/${sessId}/messages?userId=${encodeURIComponent(userId)}`
+      : `/api/sessions/${sessId}/messages`;
+
+    fetch(messagesUrl, { signal: controller.signal })
       .then(res => {
         if (!res.ok) throw new Error('Session not found');
         return res.json();
@@ -710,60 +715,20 @@ export function PracticeSection() {
       // In pure English immersion mode, skip frontend analysis UI entirely
       const isImmersionMode = langPref === 'english';
 
-      // Run analyze + chat in parallel — analyze returns <1s for instant yellow dot
-      // (skipped in English immersion mode to keep interface fully immersive)
-      const parallelRequests: [Promise<Response>, Promise<Response>] = isImmersionMode
-        ? [Promise.resolve(new Response(null, { status: 204 })), fetch('/api/chat', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              sessionId: activeSessionId,
-              userId: getUserId() || undefined,
-              userMessage: userText,
-              module: 'english',
-              roundNumber: messages.filter(m => m.role === 'user').length + 1,
-              explanationPreference: langPref,
-            }),
-          })]
-        : [fetch('/api/analyze', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ userMessage: userText }),
-          }), fetch('/api/chat', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              sessionId: activeSessionId,
-              userId: getUserId() || undefined,
-              userMessage: userText,
-              module: 'english',
-              roundNumber: messages.filter(m => m.role === 'user').length + 1,
-              explanationPreference: langPref,
-            }),
-          })];
-
-      const [analyzeRes, chatRes] = await Promise.all(parallelRequests);
+      const chatRes = await fetch('/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: activeSessionId,
+          userId: getUserId() || undefined,
+          userMessage: userText,
+          module: 'english',
+          roundNumber: messages.filter(m => m.role === 'user').length + 1,
+          explanationPreference: langPref,
+        }),
+      });
 
       if (!chatRes.ok) throw new Error('API request failed');
-
-      // Fast analysis result — show yellow dot immediately (skipped in immersion mode)
-      if (!isImmersionMode && analyzeRes.ok && analyzeRes.status !== 204) {
-        const analyzeData = await analyzeRes.json();
-        if (analyzeData.corrected && analyzeData.correctedText) {
-          setMsgExtras(prev => ({
-            ...prev,
-            [userMsgId]: {
-              _errorType: 'grammar-check',
-              _correctedText: analyzeData.correctedText,
-            },
-          }));
-        } else {
-          setMsgExtras(prev => ({
-            ...prev,
-            [userMsgId]: { _errorType: '' },
-          }));
-        }
-      }
 
       const data = await chatRes.json();
 
@@ -859,7 +824,7 @@ export function PracticeSection() {
       await fetch('/api/sessions', {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sessionId: sessionIdToProcess }),
+        body: JSON.stringify({ sessionId: sessionIdToProcess, userId }),
       });
 
       // 2.3 填充数据到 Modal
