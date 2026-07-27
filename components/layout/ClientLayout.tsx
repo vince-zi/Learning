@@ -3,15 +3,10 @@
 import React from 'react';
 import { LeftNav } from './LeftNav';
 import { FirstVisitGuide } from '@/components/ui/FirstVisitGuide';
-import { ensureUserIdentity } from '@/lib/user-id';
 import { HUB_VERSION } from '@/lib/app-version';
 
 export function ClientLayout({ children }: { children: React.ReactNode }) {
   const mainRef = React.useRef<HTMLDivElement>(null);
-
-  React.useEffect(() => {
-    ensureUserIdentity();
-  }, []);
 
   return (
     <div ref={mainRef} className="relative w-full h-dvh bg-app-bg text-text-primary font-sans selection:bg-brand-accent/30 overflow-hidden">
