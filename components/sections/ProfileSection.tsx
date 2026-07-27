@@ -6,6 +6,7 @@ import { supabase } from '@/lib/db/supabase-client';
 import { useSessionStore } from '@/store/session-store';
 import { getUserId, setUserId } from '@/lib/user-id';
 import { v4 as uuidv4 } from 'uuid';
+import { HUB_VERSION } from '@/lib/app-version';
 
 function getFriendlyErrorName(type: string): string {
   const names: Record<string, string> = {
@@ -431,6 +432,9 @@ ${weaknessesStr}`;
                 <p className="text-[10px] md:text-[11px] leading-normal text-[#666666]">
                   星盘轨迹基于你的每一次真实对话实时流转。多和 AI 朋友聊聊天，星图会愈发清晰。
                 </p>
+              </div>
+              <div className="text-[9px] font-mono tracking-widest text-[#444444]">
+                Hub v{HUB_VERSION}
               </div>
 
               {username ? (

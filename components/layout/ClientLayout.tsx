@@ -3,7 +3,6 @@
 import React from 'react';
 import { LeftNav } from './LeftNav';
 import { FirstVisitGuide } from '@/components/ui/FirstVisitGuide';
-import { HUB_VERSION } from '@/lib/app-version';
 
 export function ClientLayout({ children }: { children: React.ReactNode }) {
   const mainRef = React.useRef<HTMLDivElement>(null);
@@ -23,13 +22,6 @@ export function ClientLayout({ children }: { children: React.ReactNode }) {
       <LeftNav />
 
       <FirstVisitGuide />
-
-      <div
-        aria-label={`Hub version ${HUB_VERSION}`}
-        className="fixed left-3 top-3 z-50 rounded border border-white/10 bg-black/30 px-2 py-1 font-mono text-[10px] leading-none text-white/45 backdrop-blur-sm pointer-events-none"
-      >
-        Hub v{HUB_VERSION}
-      </div>
 
       <div className="absolute inset-0 z-10 overflow-hidden" style={{ transform: 'translate3d(0, 0, 0)' }}>
         {children}
