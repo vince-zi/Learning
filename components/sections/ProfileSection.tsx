@@ -27,6 +27,26 @@ function getFriendlyErrorName(type: string): string {
   return names[type] || type || '语法表达';
 }
 
+function formatUpdatedAt(value?: string | null): string {
+  if (!value) return '等待样本';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '等待样本';
+  return date.toLocaleString('zh-CN', {
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+function getLatestTimestamp(values: Array<string | null | undefined>): string | null {
+  const times = values
+    .map(value => value ? new Date(value).getTime() : 0)
+    .filter(time => Number.isFinite(time) && time > 0);
+  if (times.length === 0) return null;
+  return new Date(Math.max(...times)).toISOString();
+}
+
 export function ProfileSection() {
   const { activeSection, setActiveSection } = useSessionStore();
   const [loading, setLoading] = useState(true);
@@ -39,6 +59,10 @@ export function ProfileSection() {
   const [feedbackDone, setFeedbackDone] = useState(false);
   const [feedbackError, setFeedbackError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [copyError, setCopyError] = useState<string | null>(null);
+  const [profileLoadError, setProfileLoadError] = useState<string | null>(null);
+  const [sampleStats, setSampleStats] = useState({ sessionCount: 0, errorCount: 0 });
+  const [lastUpdatedAt, setLastUpdatedAt] = useState<string | null>(null);
 
   // 同步账号相关的状态
   const [currentUserId, setCurrentUserId] = useState<string>('');
@@ -54,6 +78,7 @@ export function ProfileSection() {
     let mounted = true;
     const loadProfileData = async () => {
       setLoading(true);
+      setProfileLoadError(null);
       try {
         const userId = getUserId() || '';
         if (mounted) {
@@ -82,7 +107,9 @@ export function ProfileSection() {
         const { data: sessionsData } = await supabase
           .from('learning_sessions')
           .select('created_at')
-          .eq('user_id', userId);
+          .eq('user_id', userId)
+          .order('created_at', { ascending: false })
+          .limit(100);
 
         // 3. 获取过去 7 天的 error_records 统计语法点
         const oneWeekAgo = new Date();
@@ -91,19 +118,24 @@ export function ProfileSection() {
           .from('error_records')
           .select('error_type, created_at')
           .eq('user_id', userId)
-          .gte('created_at', oneWeekAgo.toISOString());
+          .gte('created_at', oneWeekAgo.toISOString())
+          .order('created_at', { ascending: false })
+          .limit(30);
 
         let pointsList: string[] = [];
+        let allErrors: Array<{ error_type: string; created_at?: string | null }> = [];
         if (mounted) {
           if (weekErrors && weekErrors.length > 0) {
             pointsList = Array.from(new Set(weekErrors.map(e => getFriendlyErrorName(e.error_type))));
           } else {
             // 兜底：所有历史错误
-            const { data: allErrors } = await supabase
+            const { data: historicalErrors } = await supabase
               .from('error_records')
-              .select('error_type')
+              .select('error_type, created_at')
               .eq('user_id', userId)
+              .order('created_at', { ascending: false })
               .limit(30);
+            allErrors = historicalErrors || [];
             if (allErrors && allErrors.length > 0) {
               pointsList = Array.from(new Set(allErrors.map(e => getFriendlyErrorName(e.error_type))));
             }
@@ -113,12 +145,16 @@ export function ProfileSection() {
 
         // 4. 获取未解决的错误以作为薄弱环节兜底
         let weaknessesList = profileData?.weaknesses || [];
+        let activeErrors: Array<{ error_type: string; created_at?: string | null }> = [];
         if (weaknessesList.length === 0) {
-          const { data: activeErrors } = await supabase
+          const { data: activeErrorRows } = await supabase
             .from('error_records')
-            .select('error_type')
+            .select('error_type, created_at')
             .eq('user_id', userId)
-            .eq('noted_by_user', false);
+            .eq('noted_by_user', false)
+            .order('created_at', { ascending: false })
+            .limit(50);
+          activeErrors = activeErrorRows || [];
           
           if (activeErrors && activeErrors.length > 0) {
             const counts: Record<string, number> = {};
@@ -130,56 +166,81 @@ export function ProfileSection() {
               .slice(0, 2)
               .map(([type]) => `建议可以多在对话中重组「${getFriendlyErrorName(type)}」表达`);
           } else {
-            weaknessesList = ['所有表达自然顺畅，星河璀璨！'];
+            weaknessesList = ['还没有足够样本判断稳定薄弱点，先完成几轮自然对话。'];
           }
         }
 
         // 5. 获取优势兜底
         let strengthsList = profileData?.strengths || [];
+        let solvedErrors: Array<{ error_type: string; created_at?: string | null }> = [];
         if (strengthsList.length === 0) {
-          const { data: solvedErrors } = await supabase
+          const { data: solvedErrorRows } = await supabase
             .from('error_records')
-            .select('error_type')
+            .select('error_type, created_at')
             .eq('user_id', userId)
-            .eq('noted_by_user', true);
+            .eq('noted_by_user', true)
+            .order('created_at', { ascending: false })
+            .limit(30);
+          solvedErrors = solvedErrorRows || [];
           if (solvedErrors && solvedErrors.length > 0) {
             const solvedTypes = Array.from(new Set(solvedErrors.map(e => getFriendlyErrorName(e.error_type))));
             strengthsList = solvedTypes.slice(0, 2).map(type => `已自然化用「${type}」的地道表达`);
           } else {
-            strengthsList = ['具备优秀的自然英语交流与句型表达本能'];
+            strengthsList = ['样本积累中，系统会在更多对话后识别你的稳定强项。'];
           }
         }
 
         if (mounted) {
+          const sessionCount = sessionsData?.length || 0;
+          const errorCount = (weekErrors?.length || 0) + allErrors.length + activeErrors.length + solvedErrors.length;
+          const hasEnoughSamples =
+            sessionCount > 0 ||
+            errorCount > 0 ||
+            (profileData?.sessions_completed || 0) > 0 ||
+            (profileData?.sentences_produced || 0) > 0;
+
           // 整理最终的 profile
           setProfile({
             cefr_level: profileData?.cefr_level || 'A1',
             known_vocabulary_size: profileData?.known_vocabulary_size || 500,
             strengths: strengthsList,
             weaknesses: weaknessesList,
+            hasEnoughSamples,
           });
 
           // 计算专注天数
           const days = new Set(
             (sessionsData || []).map(s => new Date(s.created_at).toDateString())
           ).size;
-          setFocusDays(days || 1); // 兜底至少 1 天
+          setFocusDays(days);
 
-          setGrammarPoints(pointsList.length > 0 ? pointsList : ['基础语法表达']);
+          setGrammarPoints(pointsList.length > 0 ? pointsList : ['样本积累中']);
+          setSampleStats({ sessionCount, errorCount });
+          setLastUpdatedAt(getLatestTimestamp([
+            profileData?.updated_at,
+            sessionsData?.[0]?.created_at,
+            weekErrors?.[0]?.created_at,
+            allErrors[0]?.created_at,
+            activeErrors[0]?.created_at,
+            solvedErrors[0]?.created_at,
+          ]));
           setLoading(false);
         }
       } catch (err) {
         console.error('Error fetching profile data:', err);
         if (mounted) {
-          // 兜底数据
           setProfile({
-            cefr_level: 'A2',
-            known_vocabulary_size: 800,
-            strengths: ['具备基础英语交流和句型表达能力'],
-            weaknesses: ['时态转换不够熟练，容易遗漏过去式'],
+            cefr_level: 'A1',
+            known_vocabulary_size: 500,
+            strengths: ['画像数据暂时没有加载成功。'],
+            weaknesses: ['请稍后重试，或先继续完成一轮对话。'],
+            hasEnoughSamples: false,
           });
-          setFocusDays(1);
-          setGrammarPoints(['基础语法表达']);
+          setFocusDays(0);
+          setGrammarPoints(['加载失败']);
+          setSampleStats({ sessionCount: 0, errorCount: 0 });
+          setLastUpdatedAt(null);
+          setProfileLoadError('画像数据暂时没有加载成功');
           setLoading(false);
         }
       }
@@ -226,25 +287,49 @@ export function ProfileSection() {
     return size.toString();
   };
 
+  const hasEnoughSamples = Boolean(profile?.hasEnoughSamples);
+  const primaryFocus = hasEnoughSamples
+    ? (grammarPoints.find(point => point !== '样本积累中') || '自然对话表达')
+    : '完成 3 轮自然对话';
+  const nextActionSection = hasEnoughSamples ? 'review' : 'practice';
+  const nextActionText = hasEnoughSamples ? '去温习重点' : '开始积累样本';
+
   const generateReportText = () => {
     if (!profile) return '';
     const pointsStr = grammarPoints.join('、');
     const weaknessesStr = profile.weaknesses.map((w: string, i: number) => `  ${i + 1}. ${w}`).join('\n');
+    if (!hasEnoughSamples) {
+      return `这是我的英语口语练习起点，请先跟我完成几轮自然对话，再根据表现生成画像：
+
+- 当前状态：样本积累中
+- 建议方式：先用轻松日常话题聊天，不要急着纠错
+- 下一步目标：完成 3 轮自然对话后，再总结我的常见表达习惯`;
+    }
     
     return `这是我的英语口语表现与探索记录，接下来请根据这个跟我练习口语：
 
 - 口语境界 (CEFR)：${profile.cefr_level} (预估词汇量: ${profile.known_vocabulary_size})
+- 画像样本：${sampleStats.sessionCount} 次对话 / ${sampleStats.errorCount} 条表达记录
+- 最近更新：${formatUpdatedAt(lastUpdatedAt)}
 - 本周化用表达点：${pointsStr}
 - 建议重组的表达习惯：
-${weaknessesStr}`;
+${weaknessesStr}
+- 下一步练习重点：请围绕「${primaryFocus}」设计 3 个短对话问题，每次只纠正一个最关键表达。`;
   };
 
-  const handleCopy = () => {
+  const handleCopy = async () => {
     const text = generateReportText();
-    navigator.clipboard.writeText(text).then(() => {
+    setCopyError(null);
+    try {
+      if (!navigator.clipboard) {
+        throw new Error('Clipboard API unavailable');
+      }
+      await navigator.clipboard.writeText(text);
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
-    });
+    } catch {
+      setCopyError('复制失败，可以长按预览文本手动复制');
+    }
   };
 
   const handleSync = async () => {
@@ -350,6 +435,17 @@ ${weaknessesStr}`;
             <div>
               <h2 className="text-xl md:text-3xl font-display uppercase tracking-wider mb-1 md:mb-2 text-[#FFFFFF]">我的语言画像</h2>
               <p className="text-[10px] md:text-sm text-[#888888] font-mono tracking-widest uppercase mb-4 md:mb-8">表达直觉</p>
+              <div className="mb-4 md:mb-6 rounded-2xl border border-[#1A1A1A] bg-[#060606] px-3 py-2">
+                <div className="flex items-center justify-between gap-3 text-[10px] font-mono">
+                  <span className={hasEnoughSamples ? 'text-[#00FF9D]' : 'text-[#FFB020]'}>
+                    {hasEnoughSamples ? '画像已生成' : '样本积累中'}
+                  </span>
+                  <span className="text-[#555555]">更新 {formatUpdatedAt(lastUpdatedAt)}</span>
+                </div>
+                {profileLoadError && (
+                  <p className="mt-1 text-[10px] leading-normal text-[#FF3366]">{profileLoadError}</p>
+                )}
+              </div>
               
               <div className="space-y-4 md:space-y-6">
                 <div>
@@ -449,7 +545,7 @@ ${weaknessesStr}`;
                   </div>
                   <div className="flex items-center gap-2 text-[10px] text-[#666666] font-mono">
                     <KeyRound className="w-3.5 h-3.5 text-[#444444]" />
-                    <span>暗号已加密保护</span>
+                    <span>同步暗号仅用于 MVP 测试</span>
                   </div>
                   <button
                     onClick={handleLogout}
@@ -481,7 +577,8 @@ ${weaknessesStr}`;
                     <div className="relative">
                       <KeyRound className="absolute left-3 top-2.5 w-3.5 h-3.5 text-[#444444]" />
                       <input
-                        type="text"
+                        type="password"
+                        autoComplete="new-password"
                         value={syncPasscode}
                         onChange={(e) => {
                           setSyncPasscode(e.target.value.replace(/[^a-zA-Z0-9_-]/g, ''));
@@ -506,7 +603,7 @@ ${weaknessesStr}`;
                   </button>
 
                   <p className="text-[9px] text-[#444444] leading-normal font-sans">
-                    💡 提示：在手机和其他电脑输入相同的用户名与暗号对，即可同步词汇结晶、错题及星图星盘。
+                    提示：这是 MVP 同步暗号，请不要使用常用密码。在手机和其他电脑输入同一组用户名与暗号，即可同步词汇、错题和星图。
                   </p>
                 </div>
               )}
@@ -559,7 +656,7 @@ ${weaknessesStr}`;
             initial={{ opacity: 0, y: 15 }}
             whileInView={{ opacity: 1, y: 0 }}
             transition={{ delay: 0.45 }}
-            onClick={() => setActiveSection('review')}
+            onClick={() => setActiveSection(nextActionSection)}
             className="bg-[#0D0D0D] border border-[#1A1A1A] hover:border-[#00FF9D]/30 p-6 rounded-3xl flex items-center justify-between shadow-sm cursor-pointer group transition-all duration-300 pointer-events-auto"
           >
             <div className="flex items-center gap-4">
@@ -567,11 +664,14 @@ ${weaknessesStr}`;
                 <BookOpen className="w-6 h-6 text-[#00FF9D]" />
               </div>
               <div>
-                <h3 className="text-base font-semibold text-[#FFFFFF] group-hover:text-[#00FF9D] transition-colors">我的学习进度</h3>
-                <p className="text-xs text-[#888888] mt-1">查看这周积累与自然用到的新表达</p>
+                <h3 className="text-base font-semibold text-[#FFFFFF] group-hover:text-[#00FF9D] transition-colors">下一步练什么</h3>
+                <p className="text-xs text-[#888888] mt-1">{primaryFocus}</p>
               </div>
             </div>
-            <ChevronRight className="w-5 h-5 text-[#666666] group-hover:text-[#00FF9D] group-hover:translate-x-1 transition-all" />
+            <div className="flex items-center gap-2">
+              <span className="hidden sm:inline text-[10px] font-mono text-[#666666] group-hover:text-[#00FF9D] transition-colors">{nextActionText}</span>
+              <ChevronRight className="w-5 h-5 text-[#666666] group-hover:text-[#00FF9D] group-hover:translate-x-1 transition-all" />
+            </div>
           </motion.div>
 
           {/* 学习画像报告大卡片 */}
@@ -610,6 +710,9 @@ ${weaknessesStr}`;
                   </>
                 )}
               </button>
+              {copyError && (
+                <p className="text-[10px] text-[#FF3366] font-mono">{copyError}</p>
+              )}
             </div>
 
             {/* 报告文本预览框 */}

@@ -1,1 +1,1 @@
-export const HUB_VERSION = '2026.07.27.4';
+export const HUB_VERSION = '2026.07.27.5';
