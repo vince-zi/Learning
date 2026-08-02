@@ -18,7 +18,7 @@ function getBaseURL(): string {
 }
 
 function getModel(): string {
-  return process.env.DEEPSEEK_MODEL || 'v4flash'
+  return process.env.DEEPSEEK_MODEL || 'deepseek-v4-flash'
 }
 
 async function getClient() {

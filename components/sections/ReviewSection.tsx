@@ -1,10 +1,11 @@
 'use client';
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useRef, useCallback } from "react";
 import { ChevronRight, X, Check, Flame, BookOpen, Target, Loader2, ChevronDown, ChevronUp } from "lucide-react";
 import { supabase } from '@/lib/db/supabase-client';
 import { englishKnowledgeGraph } from '@/core/knowledge-graph/english-graph';
 import { useSessionStore } from '@/store/session-store';
 import { getUserId } from '@/lib/user-id';
+import { LOCAL_TRANSLATION_CHALLENGES, findBestMatchingChallenge } from '@/lib/review/challenges';
 
 const tokens = {
   surfaceCard: "#0D0D0D",
@@ -19,23 +20,77 @@ const tokens = {
   divider: "#1A1A1A",
 };
 
-function getClueForErrorType(type: string, original: string): string {
-  const genericHints: Record<string, string> = {
-    'grammar-tense': '试试看"昨天/刚才发生的事"需要用哪种动词形式？',
-    'grammar-article': '单数可数名词前面少了点什么？',
-    'grammar-preposition': '固定搭配的介词是什么？回顾一下这个短语的完整形式。',
-    'grammar-word-order': '英语的语序和中文不太一样，试试调整词的位置。',
-    'grammar-agreement': '主语和动词要"一致"——单数主语配单数动词。',
-    'vocabulary-choice': '这个词在这种情况下不太自然，母语者会怎么说？',
-    'expression-chinglish': '试着用英文的思维方式重新组织这句话，而不是逐字翻译。',
-    'expression-incomplete': '这个句子缺少了关键成分——是主语、动词还是宾语？',
-    '时态 / 助动词': '要不要加个助动词？表示"将要"或"正在"时，需要一个帮手词。',
-    '介词搭配': '这个动词后面要跟哪个介词？回忆一下这个短语的固定搭配。',
-    '时态错误': '时间决定了动词的形式——这件事发生在过去、现在还是将来？',
-    '冠词错误': '这个名词前面要加 a/an 还是 the？可数名词不能光着身子。',
-    '中式英语': '试着用英文的语序和习惯来表达，而不是中文直译。',
+type ReviewChallenge = {
+  prompt_cn: string;
+  reference_answers: string[];
+  source?: 'dynamic' | 'local' | 'legacy';
+};
+
+function getReviewChallenge(value: unknown): ReviewChallenge | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const candidate = value as Partial<ReviewChallenge>;
+  if (typeof candidate.prompt_cn !== 'string' || !Array.isArray(candidate.reference_answers)) return null;
+  const answers = candidate.reference_answers.filter((answer): answer is string => typeof answer === 'string' && answer.trim().length > 0);
+  return candidate.prompt_cn.trim() && answers.length > 0
+    ? { prompt_cn: candidate.prompt_cn.trim(), reference_answers: answers, source: candidate.source }
+    : null;
+}
+
+function getSummaryHint(type: string): string {
+  const genericSummary: Record<string, string> = {
+    'grammar-tense': '过去时间点发生的动作，动词形态需同步变化。',
+    'grammar-article': '单数可数名词需搭配限定词冠词修饰。',
+    'grammar-preposition': '动词与介词的固定搭接逻辑。',
+    'grammar-word-order': '标准英文疑问句/否定句语序结构。',
+    'grammar-agreement': '第三人称单数主谓呼应变形。',
+    'vocabulary-choice': '地道习惯用词与搭配选择。',
+    'expression-chinglish': '摆脱中式直译，采用英文原生框架构句。',
+    'expression-incomplete': '补全谓语或核心动作成分。',
   };
-  return genericHints[type] || `"${original.slice(0, 20)}..." 这里可以改得更自然一些。`;
+  return genericSummary[type] || genericSummary['expression-chinglish'];
+}
+
+function getDetailedDiagnosticClue(type: string, original: string, challengeText?: string): string {
+  const targetStr = challengeText || original || '';
+  const lower = targetStr.toLowerCase()
+
+  if (/very\s+(like|love|enjoy|hate)/i.test(lower)) {
+    return '中文习惯说"我很喜欢"，但英文中 very 不能直接修饰动词(like)，需要用 really 放在动词前，或用 very much 放在句尾。'
+  }
+  if (/open\s+the\s+(light|tv|computer)/i.test(lower) || /开(灯|电视|电脑)/.test(targetStr)) {
+    return '开关电器或灯具要用 turn on / turn off，不能使用开门大门的 open / close。'
+  }
+  if (/close\s+the\s+(light|tv|computer)/i.test(lower) || /关(灯|电视|电脑)/.test(targetStr)) {
+    return '关掉电器、电视或灯具要用 turn off / switch off，不能使用 close。'
+  }
+  if (/discuss\s+about/i.test(lower) || /讨论/.test(targetStr)) {
+    return 'discuss 是及物动词，后面直接跟讨论的内容，不需要加多余的介词 about。'
+  }
+  if (/go\s+to\s+home/i.test(lower) || /回家/.test(targetStr)) {
+    return 'home 在这里是副词（自带"往家走"的方向），前面不能加介词 to，直接说 go home。'
+  }
+  if (/listen\s+music/i.test(lower) || /听音乐/.test(targetStr)) {
+    return 'listen 是不及物动词，后面听的对象必须用介词 to 粘合，即 listen to music。'
+  }
+  if (/(?:yesterday|last|ago)\b/i.test(lower) || /\b(go|buy|watch|finish|see|make|take)\b/i.test(lower) || /昨天|上个|年前|过去/.test(targetStr)) {
+    return '句子中有表示过去的时间（如 yesterday, last week），或者动作已经发生，动词必须变身为过去式（如 go→went, buy→bought）。'
+  }
+  if (/I\s+not\s+(like|know|think|want)/i.test(lower)) {
+    return '否定句缺少助动词，不能直接在主语后加 not，需要用 don\'t / doesn\'t + 动词原形。'
+  }
+
+  const genericHints: Record<string, string> = {
+    'grammar-tense': '检查句子的时间背景——过去发生的事，动词需要使用过去式变身。',
+    'grammar-article': '单数可数名词前面需要加上 a / an / the 小帽子修饰。',
+    'grammar-preposition': '注意动词与介词的固定搭配（如 listen to, depend on）。',
+    'grammar-word-order': '注意英文的语序结构，疑问句或否定句需要加上助动词。',
+    'grammar-agreement': '第三人称单数主语（He/She/It）对应的动词尾部要变三单形式。',
+    'vocabulary-choice': '这个用词不太符合英语母语者的表达习惯，换个更地道的搭词试试。',
+    'expression-chinglish': '顺着中文字面直译容易产生中式英语，试着用英文习惯的主-动-宾语序表达。',
+    'expression-incomplete': '句子成分不完整，检查是否漏掉了主语、动词或核心谓语成分。',
+  };
+
+  return genericHints[type] || genericHints['expression-chinglish'];
 }
 
 // 从 review_scenario 中提取中文场景部分（格式："中文场景 | English answer"）
@@ -44,6 +99,22 @@ function getScenarioDisplayText(scenario: string | null): string | null {
   const pipeIndex = scenario.lastIndexOf('|');
   if (pipeIndex === -1) return scenario;
   return scenario.slice(0, pipeIndex).trim();
+}
+
+function getStage1Answer(scenario: string | null): string | null {
+  if (!scenario) return null;
+  const pipeIndex = scenario.lastIndexOf('|');
+  if (pipeIndex !== -1) {
+    const ans = scenario.slice(pipeIndex + 1).trim();
+    if (ans) return ans;
+  }
+  // 如果老记录没有竖线分割答案，根据中文文本在全局题库中精确匹配真正的答案！
+  const allGlobalChallenges = Object.values(LOCAL_TRANSLATION_CHALLENGES).flat();
+  const matched = allGlobalChallenges.find(c => scenario.includes(c.cn) || (c.cn && c.cn.length > 2 && scenario.includes(c.cn.slice(0, 4))));
+  if (matched) {
+    return matched.en;
+  }
+  return null;
 }
 
 function renderFormattedText(text: string): React.ReactNode {
@@ -124,14 +195,23 @@ function renderFormattedText(text: string): React.ReactNode {
 function renderAiTaskWithColors(text: string): React.ReactNode {
   if (!text) return null;
   
+  // Clean duplicated nested headers in AI text
+  let cleanedText = text.replace(/📌\s*【新场景挑战】\s*[:：]?/g, '');
+  
   const regex = /(【新场景挑战】|Now here's a new scenario[^\n:]*|Now let's try a new scenario[^\n:]*|Now try this:|New scenario challenge:|New scenario:)/i;
   
-  const match = text.match(regex);
+  const match = cleanedText.match(regex);
   if (match && match.index !== undefined) {
     const splitIndex = match.index;
     const splitKey = match[0];
-    const prefix = text.slice(0, splitIndex).trim();
-    const suffix = text.slice(splitIndex + splitKey.length).trim();
+    const prefix = cleanedText.slice(0, splitIndex).trim();
+    const suffix = cleanedText
+      .slice(splitIndex + splitKey.length)
+      .trim()
+      .replace(/^【新场景挑战】\s*[:：]?/, '')
+      .replace(/^请用英文翻译以下句子[:：]?\s*/, '')
+      .replace(/^[“”"'\s]+|[“”"'\s]+$/g, '')
+      .trim();
     
     return (
       <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
@@ -172,7 +252,7 @@ function renderAiTaskWithColors(text: string): React.ReactNode {
       lineHeight: 1.6,
       fontSize: 14,
     }}>
-      {renderFormattedText(text)}
+      {renderFormattedText(cleanedText)}
     </div>
   );
 }
@@ -249,8 +329,34 @@ function ReviewModal({ record, userId, onClose, onComplete }: { record: any, use
   const [aiTask, setAiTask] = useState('');
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [showClue, setShowClue] = useState(false);
+  const [attemptCount, setAttemptCount] = useState(0);
+  const [showAnswer, setShowAnswer] = useState(false);
+  const [currentScenario, setCurrentScenario] = useState<string | null>(record.reviewScenario);
+  const [currentReviewChallenge, setCurrentReviewChallenge] = useState<ReviewChallenge | null>(getReviewChallenge(record.reviewChallenge));
+
+  const getBestAvailableScenario = () => {
+    if (currentReviewChallenge?.prompt_cn) {
+      return `【新场景挑战】请用英文翻译以下句子：“${currentReviewChallenge.prompt_cn}”`;
+    }
+    const textFromScenario = getScenarioDisplayText(currentScenario || record.reviewScenario);
+    if (textFromScenario && !/开灯|关灯|light|喜欢学英语|打篮球|basketball/i.test(textFromScenario)) {
+      return textFromScenario;
+    }
+    if (aiTask) {
+      const match = aiTask.match(/“([^”]+)”/);
+      if (match && match[1] && !/开灯|关灯|light/i.test(match[1])) {
+        return `【新场景挑战】请用英文翻译以下句子：“${match[1]}”`;
+      }
+    }
+    const errKey = record.errorType || 'expression-chinglish';
+    const challenges = LOCAL_TRANSLATION_CHALLENGES[errKey] || LOCAL_TRANSLATION_CHALLENGES['expression-chinglish'];
+    const matched = findBestMatchingChallenge(record.fixed || record.original, challenges, [], record.id);
+    return `【新场景挑战】请用英文翻译以下句子：“${matched.cn}”`;
+  };
 
   const stepDone = (idx: number) => stage > idx;
+
+  const pendingSubmitRef = useRef<string | null>(null);
 
   useEffect(() => {
     let mounted = true;
@@ -274,6 +380,13 @@ function ReviewModal({ record, userId, onClose, onComplete }: { record: any, use
           if (mounted && chatData.message?.content) {
             setAiTask(chatData.message.content);
           }
+          if (pendingSubmitRef.current) {
+            const queuedText = pendingSubmitRef.current;
+            pendingSubmitRef.current = null;
+            setTimeout(() => {
+              handleSubmitWithText(queuedText, data.session.id);
+            }, 50);
+          }
         }
       } catch (err) {
         console.error('Session init error:', err);
@@ -285,8 +398,9 @@ function ReviewModal({ record, userId, onClose, onComplete }: { record: any, use
     return () => { mounted = false; };
   }, [record.id]);
 
-  const handleSubmit = async () => {
-    if (isSubmittingRef.current || !inputValue.trim() || !sessionId) return;
+  const handleSubmitWithText = async (textToSend: string, activeSessionId?: string) => {
+    const sId = activeSessionId || sessionId;
+    if (isSubmittingRef.current || !textToSend.trim() || !sId) return;
     isSubmittingRef.current = true;
     setIsLoading(true);
     setAiFeedback('');
@@ -297,20 +411,35 @@ function ReviewModal({ record, userId, onClose, onComplete }: { record: any, use
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ 
-          sessionId, 
+          sessionId: sId, 
           userId, 
-          userMessage: inputValue, 
+          userMessage: textToSend, 
           isEnglish: true,
-          reviewStage: stage
+          reviewStage: stage,
+          reviewRecordId: record.id,
+          reviewOriginalText: record.original,
+          reviewCorrectedText: record.fixed,
+          reviewScenario: record.reviewScenario,
+          reviewChallenge: currentReviewChallenge,
         })
       });
       const data = await res.json();
       
       if (data.isResolved) {
         setInputValue('');
+        setAttemptCount(0);
+        setShowAnswer(false);
+        setAiFeedback('');
+        setIsError(false);
         if (data.resolvedStage === 1) {
           setStage(1);
           setSuccessMessage('✅ 答对啦！成功通过第一关，进入第二关。');
+          if (data.newReviewScenario) {
+            setCurrentScenario(data.newReviewScenario);
+          }
+          if (data.newReviewChallenge) {
+            setCurrentReviewChallenge(getReviewChallenge(data.newReviewChallenge));
+          }
           if (data.message?.content) {
             setAiTask(data.message.content);
           }
@@ -320,7 +449,8 @@ function ReviewModal({ record, userId, onClose, onComplete }: { record: any, use
         }
       } else {
         setIsError(true);
-        setAiFeedback(data.message?.content || '句子表达仍有提升空间，再试一次吧。');
+        setAttemptCount(prev => prev + 1);
+        setAiFeedback(data.message?.content || '💡 提示：请仔细核对单词拼写、动词时态或是否漏掉了关键修饰词。');
       }
     } catch (err) {
       setIsError(true);
@@ -329,6 +459,15 @@ function ReviewModal({ record, userId, onClose, onComplete }: { record: any, use
       isSubmittingRef.current = false;
       setIsLoading(false);
     }
+  };
+
+  const handleSubmit = async () => {
+    if (!inputValue.trim()) return;
+    if (!sessionId) {
+      pendingSubmitRef.current = inputValue;
+      return;
+    }
+    handleSubmitWithText(inputValue);
   };
 
   return (
@@ -445,12 +584,12 @@ function ReviewModal({ record, userId, onClose, onComplete }: { record: any, use
                     {record.original}
                   </div>
                 ) : (
-                  renderAiTaskWithColors(getScenarioDisplayText(record.reviewScenario) || aiTask || "加载新场景中...")
+                  renderAiTaskWithColors(getBestAvailableScenario())
                 )}
               </div>
 
-              {/* first-round inline grammar explanation */}
-              {stage === 0 && record.explanation && (
+              {/* inline grammar explanation & cognitive scaffold clue */}
+              {stage === 0 ? (
                 <div
                   style={{
                     background: tokens.tealSoft,
@@ -461,8 +600,8 @@ function ReviewModal({ record, userId, onClose, onComplete }: { record: any, use
                 >
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                     <span>
-                      <span style={{ color: tokens.teal, fontWeight: 600, marginRight: 4 }}>语言灵感</span>
-                      {record.explanation}
+                      <span style={{ color: tokens.teal, fontWeight: 600, marginRight: 4 }}>💡 语法攻克线索 ({getFriendlyErrorName(record.category)})</span>
+                      {getSummaryHint(record.category)}
                     </span>
                     <button
                       onClick={() => setShowClue(!showClue)}
@@ -479,7 +618,7 @@ function ReviewModal({ record, userId, onClose, onComplete }: { record: any, use
                         flexShrink: 0,
                       }}
                     >
-                      {showClue ? '收起线索' : '💡 获取线索'}
+                      {showClue ? '收起病因' : '💡 展开病因'}
                     </button>
                   </div>
                   {showClue && (
@@ -492,14 +631,75 @@ function ReviewModal({ record, userId, onClose, onComplete }: { record: any, use
                       fontSize: 12,
                       lineHeight: 1.5,
                     }}>
-                      <div>💡 {getClueForErrorType(record.category, record.original)}</div>
+                      <div>💡 错因剖析与引导：{record.explanation || getDetailedDiagnosticClue(record.category, record.original)}</div>
                       {record.fixed && record.fixed !== '待 AI 修正...' && (
-                        <div style={{ marginTop: 6, paddingTop: 6, borderTop: '1px dashed rgba(255, 255, 255, 0.1)', color: tokens.gold }}>
-                          👉 参考表达：{record.fixed}
+                        <div style={{ marginTop: 6, paddingTop: 6, borderTop: '1px dashed rgba(255, 255, 255, 0.1)' }}>
+                          {(attemptCount >= 2 || showAnswer) ? (
+                            <div style={{ color: tokens.gold, fontWeight: 600 }}>
+                              👉 原句润色参考：{record.fixed}
+                            </div>
+                          ) : (
+                            <button
+                              onClick={() => setShowAnswer(true)}
+                              style={{
+                                background: 'none',
+                                border: 'none',
+                                color: tokens.textSecondary,
+                                fontSize: 11,
+                                cursor: 'pointer',
+                                padding: 0,
+                                textDecoration: 'underline',
+                                opacity: 0.8,
+                              }}
+                            >
+                              💡 想不出怎么改？点击提前解锁原句润色参考
+                            </button>
+                          )}
                         </div>
                       )}
                     </div>
                   )}
+                </div>
+              ) : (
+                <div
+                  style={{
+                    background: tokens.goldSoft,
+                    border: `1px solid ${tokens.gold}33`,
+                    borderRadius: 8, padding: "10px 12px", marginBottom: 14,
+                    fontSize: 12, color: tokens.textSecondary, lineHeight: 1.6,
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <span style={{ color: tokens.gold, fontWeight: 600 }}>
+                      🎯 考核语法点：{getFriendlyErrorName(record.category)} (在全新语境下迁移运用)
+                    </span>
+                  </div>
+                  <div style={{ marginTop: 6, fontSize: 12, color: tokens.textPrimary, lineHeight: 1.5 }}>
+                    💡 答题要点：{getDetailedDiagnosticClue(record.category, record.original, currentReviewChallenge?.prompt_cn || getScenarioDisplayText(currentScenario || record.reviewScenario) || undefined)}
+                  </div>
+                  <div style={{ marginTop: 6, paddingTop: 6, borderTop: '1px dashed rgba(255, 255, 255, 0.1)' }}>
+                    {(attemptCount >= 2 || showAnswer) ? (
+                      <div style={{ color: tokens.gold, fontWeight: 600 }}>
+                        👉 全新场景参考翻译：{currentReviewChallenge?.reference_answers[0] || getStage1Answer(currentScenario || record.reviewScenario) || "Don't forget to turn off the TV."}
+                      </div>
+                    ) : (
+                      <button
+                        onClick={() => setShowAnswer(true)}
+                        style={{
+                          background: 'none',
+                          border: 'none',
+                          color: tokens.textSecondary,
+                          fontSize: 11,
+                          cursor: 'pointer',
+                          padding: 0,
+                          textDecoration: 'underline',
+                          opacity: 0.8,
+                        }}
+                      >
+                        💡 想不出怎么翻译？点击提前解锁全新场景参考翻译
+                      </button>
+                    )}
+                  </div>
                 </div>
               )}
 
@@ -515,8 +715,7 @@ function ReviewModal({ record, userId, onClose, onComplete }: { record: any, use
                   fontSize: 13,
                   lineHeight: 1.5,
                 }}>
-                  <span style={{ fontWeight: 'bold', color: tokens.coral }}>🌱 还可以说得更地道，试着调整一下：</span>
-                  <div style={{ marginTop: 8 }}>{renderFormattedText(aiFeedback)}</div>
+                  <div>{renderFormattedText(aiFeedback)}</div>
                 </div>
               )}
 
@@ -548,7 +747,7 @@ function ReviewModal({ record, userId, onClose, onComplete }: { record: any, use
                 autoCapitalize="off"
                 autoCorrect="off"
                 spellCheck={false}
-                disabled={isLoading || !sessionId}
+                disabled={!sessionId}
                 onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); handleSubmit(); } }}
                 rows={3}
                 style={{
@@ -660,6 +859,7 @@ function ErrorCard({ record, onReview }: { record: any, onReview: () => void }) 
   const info = stageInfo[record.stage];
   const [isExpanded, setIsExpanded] = useState(false);
   const isConquered = record.stage === 2;
+  const isReviewAvailable = record.stage < 2 && record.isDue;
 
   return (
     <div
@@ -779,26 +979,52 @@ function ErrorCard({ record, onReview }: { record: any, onReview: () => void }) 
       )}
 
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-        <span style={{ fontSize: 11, color: info.color, fontFamily: "'JetBrains Mono', monospace" }}>
-          ● {info.label}
-        </span>
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <span style={{ fontSize: 11, color: info.color, fontFamily: "'JetBrains Mono', monospace" }}>
+            ● {info.label}
+          </span>
+          <span style={{
+            fontSize: 10,
+            padding: "2px 6px",
+            borderRadius: 4,
+            background: record.masteryLevel > 0 ? tokens.tealSoft : tokens.goldSoft,
+            color: record.masteryLevel > 0 ? tokens.teal : tokens.gold,
+            fontWeight: 600,
+          }}>
+            掌握度 L{record.masteryLevel || 0}/3
+          </span>
+          {record.stage < 2 && !record.isDue && (
+            <span style={{
+              fontSize: 10,
+              padding: "2px 6px",
+              borderRadius: 4,
+              background: "#ffffff10",
+              color: tokens.textSecondary,
+              fontWeight: 600,
+            }}>
+              养成中 · {record.nextReviewLabel}
+            </span>
+          )}
+        </div>
         {record.stage < 2 && (
           <button
-            onClick={onReview}
+            onClick={isReviewAvailable ? onReview : undefined}
+            disabled={!isReviewAvailable}
             style={{
               display: "flex",
               alignItems: "center",
               gap: 4,
               background: "none",
               border: "none",
-              color: tokens.teal,
+              color: isReviewAvailable ? tokens.teal : tokens.textSecondary,
               fontSize: 12,
               fontFamily: "Inter, sans-serif",
               fontWeight: 600,
-              cursor: "pointer",
+              cursor: isReviewAvailable ? "pointer" : "not-allowed",
+              opacity: isReviewAvailable ? 1 : 0.65,
             }}
           >
-            {record.stage === 0 ? "开始温习" : "继续第二关"} <ChevronRight size={13} />
+            {isReviewAvailable ? (record.stage === 0 ? "开始温习" : "继续第二关") : "未到复习时间"} <ChevronRight size={13} />
           </button>
         )}
       </div>
@@ -821,8 +1047,9 @@ export function ReviewSection() {
     }
   };
 
-  const fetchRecords = async () => {
-    setIsLoading(true);
+  const fetchRecords = useCallback(async (options?: { silent?: boolean }) => {
+    const silent = options?.silent ?? false;
+    if (!silent) setIsLoading(true);
     setFetchError(false);
     try {
       const userId = getUserId();
@@ -841,7 +1068,16 @@ export function ReviewSection() {
 
       const mapped = data.map(d => {
         const stageNum = d.noted_by_user ? 2 : (d.error_pattern?.endsWith(':stage-1') ? 1 : 0);
-        const diffTime = Math.abs(new Date().getTime() - new Date(d.created_at).getTime());
+        const now = new Date();
+        const nextReviewDate = d.next_review_at ? new Date(d.next_review_at) : null;
+        const isDue = stageNum === 2 || !nextReviewDate || nextReviewDate.getTime() <= now.getTime();
+        const nextDiffMs = nextReviewDate ? nextReviewDate.getTime() - now.getTime() : 0;
+        const nextReviewLabel = !nextReviewDate || isDue
+          ? '现在可练'
+          : nextDiffMs < 24 * 60 * 60 * 1000
+            ? `${Math.max(1, Math.ceil(nextDiffMs / (1000 * 60 * 60)))} 小时后`
+            : `${Math.ceil(nextDiffMs / (1000 * 60 * 60 * 24))} 天后`;
+        const diffTime = Math.abs(now.getTime() - new Date(d.created_at).getTime());
         const diffDays = Math.floor(diffTime / (1000 * 60 * 60 * 24));
         const dateStr = diffDays === 0 ? '今天' : diffDays === 1 ? '昨天' : `${diffDays} 天前`;
 
@@ -862,50 +1098,55 @@ export function ReviewSection() {
           id: d.id,
           original: d.original_text,
           fixed: d.corrected_text || '待 AI 修正...',
+          errorType: d.error_type || 'expression-chinglish',
           category: getFriendlyErrorName(d.error_type || 'grammar'),
           cefrLevel: getFriendlySeverity(d.severity),
           explanation: d.explanation || null,
           reviewScenario: d.review_scenario || null,
+          reviewChallenge: getReviewChallenge(d.review_challenge),
+          masteryLevel: typeof d.mastery_level === 'number' ? d.mastery_level : 0,
+          nextReviewAt: d.next_review_at || null,
+          isDue,
+          nextReviewLabel,
           stage: stageNum,
           date: dateStr,
+          createdAt: d.created_at,
           dialogueContext,
+          regressedAt: d.regressed_at || null,
         };
       });
       
-      // 错句去重合并与最高关卡进度同步
-      const seen = new Set<string>();
-      const deduplicated: typeof mapped = [];
+      // 错句去重：选择一个真实代表记录，不再把其它记录的 stage 套到当前 id 上。
       const normalizeText = (text: string) => {
         return text.toLowerCase().trim().replace(/[.,!?，。！？]/g, '');
       };
 
-      // 1. 找出重复句子中取得的最高 stage 状态
-      const maxStageMap = new Map<string, number>();
+      const representativeMap = new Map<string, typeof mapped[number]>();
+      const shouldPrefer = (candidate: typeof mapped[number], current: typeof mapped[number]) => {
+        if (candidate.stage < 2 && current.stage === 2) return true;
+        if (candidate.stage === 2 && current.stage < 2) return false;
+        if (candidate.isDue && !current.isDue) return true;
+        if (!candidate.isDue && current.isDue) return false;
+        const candidateNext = candidate.nextReviewAt ? new Date(candidate.nextReviewAt).getTime() : 0;
+        const currentNext = current.nextReviewAt ? new Date(current.nextReviewAt).getTime() : 0;
+        if (candidateNext !== currentNext) return candidateNext < currentNext;
+        return new Date(candidate.createdAt).getTime() > new Date(current.createdAt).getTime();
+      };
+
       mapped.forEach(item => {
         const norm = normalizeText(item.original);
-        const currentMax = maxStageMap.get(norm) ?? 0;
-        if (item.stage > currentMax) {
-          maxStageMap.set(norm, item.stage);
-        }
+        const current = representativeMap.get(norm);
+        if (!current || shouldPrefer(item, current)) representativeMap.set(norm, item);
       });
 
-      // 2. 过滤去重，只保留最新的一条，并将 stage 强行同步为该句取得的全局最高 stage
-      mapped.forEach(item => {
-        const norm = normalizeText(item.original);
-        if (!seen.has(norm)) {
-          seen.add(norm);
-          const maxStage = maxStageMap.get(norm) ?? item.stage;
-          deduplicated.push({
-            ...item,
-            stage: maxStage
-          });
-        }
-      });
+      const deduplicated = Array.from(representativeMap.values());
 
-      // 3. 对去重后的卡片按掌握状态排序（未消灭置顶，已消灭置底）
+      // 对去重后的卡片排序：到期可练置顶，未到期养成中其次，已掌握置底。
       const sorted = deduplicated.sort((a, b) => {
         if (a.stage === 2 && b.stage < 2) return 1;
         if (a.stage < 2 && b.stage === 2) return -1;
+        if (a.isDue && !b.isDue) return -1;
+        if (!a.isDue && b.isDue) return 1;
         return 0; // 保持原有创建时间降序
       });
       
@@ -915,15 +1156,34 @@ export function ReviewSection() {
       console.error('fetchRecords error:', err);
       setFetchError(true);
     } finally {
-      setIsLoading(false);
+      if (!silent) setIsLoading(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
-    if (activeSection === 'review') {
-      fetchRecords();
-    }
-  }, [activeSection]);
+    if (activeSection !== 'review') return;
+
+    fetchRecords();
+
+    const refreshIfVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void fetchRecords({ silent: true });
+      }
+    };
+    const refreshOnFocus = () => {
+      void fetchRecords({ silent: true });
+    };
+    const intervalId = window.setInterval(refreshIfVisible, 60 * 1000);
+
+    document.addEventListener('visibilitychange', refreshIfVisible);
+    window.addEventListener('focus', refreshOnFocus);
+
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', refreshIfVisible);
+      window.removeEventListener('focus', refreshOnFocus);
+    };
+  }, [activeSection, fetchRecords]);
 
   const pendingCount = records.filter((r) => r.stage < 2).length;
   const masteredCount = records.filter((r) => r.stage === 2).length;
@@ -1041,7 +1301,7 @@ export function ReviewSection() {
             <div style={{ textAlign: 'center', color: tokens.textSecondary, marginTop: 40, fontSize: 14 }}>
               <div style={{ marginBottom: 16 }}>加载失败，请检查网络后重试</div>
               <button
-                onClick={fetchRecords}
+                onClick={() => fetchRecords()}
                 style={{
                   padding: "10px 24px",
                   borderRadius: 8,
@@ -1059,9 +1319,34 @@ export function ReviewSection() {
             </div>
           ) : tab === "all" ? (
             records.length > 0 ? (
-              records.map((r) => (
-                <ErrorCard key={r.id} record={r} onReview={() => setReviewing(r)} />
-              ))
+              <>
+                {/* 旧习惯复发：独一档置顶（已改掉又出现，值得警觉） */}
+                {records.some(r => r.regressedAt) && (
+                  <div style={{ marginBottom: 20 }}>
+                    <div style={{
+                      padding: "14px 16px",
+                      borderRadius: 12,
+                      border: "1px solid rgba(201,161,93,0.35)",
+                      background: "rgba(201,161,93,0.07)",
+                      marginBottom: 12,
+                    }}>
+                      <div style={{ fontSize: 13, fontWeight: 700, color: tokens.gold, marginBottom: 4 }}>
+                        ⚠️ 旧习惯复发
+                      </div>
+                      <div style={{ fontSize: 12, color: tokens.textSecondary, lineHeight: 1.6 }}>
+                        你以前已经改掉了这些表达习惯，最近又出现了——值得注意，重新顺一遍就稳了。
+                      </div>
+                    </div>
+                    {records.filter(r => r.regressedAt).map((r) => (
+                      <ErrorCard key={r.id} record={r} onReview={() => setReviewing(r)} />
+                    ))}
+                  </div>
+                )}
+                {/* 普通错题 */}
+                {records.filter(r => !r.regressedAt).map((r) => (
+                  <ErrorCard key={r.id} record={r} onReview={() => setReviewing(r)} />
+                ))}
+              </>
             ) : (
               <div style={{ textAlign: 'center', color: tokens.textSecondary, marginTop: 40, fontSize: 14 }}>
                 <div style={{ marginBottom: 16 }}>暂无积累的表达，多开启几次对话练习吧！</div>

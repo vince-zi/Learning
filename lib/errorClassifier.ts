@@ -296,7 +296,7 @@ export function generateStepByStepCritique(
   const formulaText = getGrammarSkeleton(errorType, correctSentence)
 
   const lines: string[] = []
-  lines.push(`接近了，再试一次吧～`)
+  lines.push(`💡 **表达调整建议**：`)
   lines.push(`📊 **差分对比**（红删绿增）：${diffDisplay}`)
   lines.push(`📐 **语法结构**：\n\n${formulaText}`)
 

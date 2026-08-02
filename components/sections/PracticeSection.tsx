@@ -5,6 +5,8 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { Send, Lightbulb, Languages, Sparkles, MessageSquare, CheckCircle2, Info, Mic, MicOff, Volume2, VolumeX, Loader2 } from 'lucide-react';
 import { useSessionStore } from '@/store/session-store';
 import { getUserId, setUserId } from '@/lib/user-id';
+import { CelebrationBubble } from '@/components/chat/CelebrationBubble';
+import type { CelebrationData } from '@/components/chat/CelebrationBubble';
 
 const ERROR_HINT_MAP: Record<string, { short: string; tip: string }> = {
   'grammar-tense':       { short: '时态', tip: '什么时候发生的事，动词就要穿什么衣服。昨天的事 → 过去式(went/did)；正在发生 → 进行时(going)；平时常做的事 → 现在式(go)。' },
@@ -507,6 +509,9 @@ export function PracticeSection() {
   const [expandedDiffId, setExpandedDiffId] = useState<string | null>(null);
   const lastUserMsgIdRef = useRef<string | null>(null);
   const [msgExtras, setMsgExtras] = useState<Record<string, { _errorType?: string; _correctedText?: string; _hintText?: string }>>({});
+  // 系统发现彩蛋（独立气泡，每会话最多一条）
+  const [celebrationBubbles, setCelebrationBubbles] = useState<CelebrationData[]>([]);
+  const celebrationShownRef = useRef(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const [isEndingSession, setIsEndingSession] = useState(false);
   const [showEndConfirm, setShowEndConfirm] = useState(false);
@@ -529,7 +534,12 @@ export function PracticeSection() {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 8000);
 
-    fetch(`/api/sessions/${sessId}/messages`, { signal: controller.signal })
+    const userId = getUserId();
+    const messagesUrl = userId
+      ? `/api/sessions/${sessId}/messages?userId=${encodeURIComponent(userId)}`
+      : `/api/sessions/${sessId}/messages`;
+
+    fetch(messagesUrl, { signal: controller.signal })
       .then(res => {
         if (!res.ok) throw new Error('Session not found');
         return res.json();
@@ -566,6 +576,8 @@ export function PracticeSection() {
 
   const handleStartNewSession = () => {
     setIsInitializing(true);
+    celebrationShownRef.current = false;
+    setCelebrationBubbles([]);
     fetch('/api/sessions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -710,60 +722,20 @@ export function PracticeSection() {
       // In pure English immersion mode, skip frontend analysis UI entirely
       const isImmersionMode = langPref === 'english';
 
-      // Run analyze + chat in parallel — analyze returns <1s for instant yellow dot
-      // (skipped in English immersion mode to keep interface fully immersive)
-      const parallelRequests: [Promise<Response>, Promise<Response>] = isImmersionMode
-        ? [Promise.resolve(new Response(null, { status: 204 })), fetch('/api/chat', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              sessionId: activeSessionId,
-              userId: getUserId() || undefined,
-              userMessage: userText,
-              module: 'english',
-              roundNumber: messages.filter(m => m.role === 'user').length + 1,
-              explanationPreference: langPref,
-            }),
-          })]
-        : [fetch('/api/analyze', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ userMessage: userText }),
-          }), fetch('/api/chat', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              sessionId: activeSessionId,
-              userId: getUserId() || undefined,
-              userMessage: userText,
-              module: 'english',
-              roundNumber: messages.filter(m => m.role === 'user').length + 1,
-              explanationPreference: langPref,
-            }),
-          })];
-
-      const [analyzeRes, chatRes] = await Promise.all(parallelRequests);
+      const chatRes = await fetch('/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: activeSessionId,
+          userId: getUserId() || undefined,
+          userMessage: userText,
+          module: 'english',
+          roundNumber: messages.filter(m => m.role === 'user').length + 1,
+          explanationPreference: langPref,
+        }),
+      });
 
       if (!chatRes.ok) throw new Error('API request failed');
-
-      // Fast analysis result — show yellow dot immediately (skipped in immersion mode)
-      if (!isImmersionMode && analyzeRes.ok && analyzeRes.status !== 204) {
-        const analyzeData = await analyzeRes.json();
-        if (analyzeData.corrected && analyzeData.correctedText) {
-          setMsgExtras(prev => ({
-            ...prev,
-            [userMsgId]: {
-              _errorType: 'grammar-check',
-              _correctedText: analyzeData.correctedText,
-            },
-          }));
-        } else {
-          setMsgExtras(prev => ({
-            ...prev,
-            [userMsgId]: { _errorType: '' },
-          }));
-        }
-      }
 
       const data = await chatRes.json();
 
@@ -804,6 +776,12 @@ export function PracticeSection() {
           content: data.message.content,
           createdAt: new Date().toISOString(),
         });
+
+        // 系统发现彩蛋：每会话最多一条，独立气泡呈现
+        if (data.celebration && !celebrationShownRef.current) {
+          celebrationShownRef.current = true;
+          setCelebrationBubbles(prev => [...prev, { id: `celeb_${Date.now()}`, ...data.celebration }]);
+        }
       }
     } catch (err) {
       console.error(err);
@@ -859,7 +837,7 @@ export function PracticeSection() {
       await fetch('/api/sessions', {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sessionId: sessionIdToProcess }),
+        body: JSON.stringify({ sessionId: sessionIdToProcess, userId }),
       });
 
       // 2.3 填充数据到 Modal
@@ -891,7 +869,7 @@ export function PracticeSection() {
   };
 
   return (
-    <div className="w-full h-full flex flex-col pt-12 pb-0 items-center justify-center pointer-events-auto">
+    <div className="w-full h-full flex flex-col pt-12 pb-0 items-center justify-center pointer-events-auto relative">
       <div className="max-w-2xl w-full h-full flex flex-col relative overflow-hidden">
 
         
@@ -1011,6 +989,11 @@ export function PracticeSection() {
                   />
                 )
               })}
+
+              {/* 系统发现彩蛋（独立气泡） */}
+              {celebrationBubbles.map((cb) => (
+                <CelebrationBubble key={cb.id} data={cb} />
+              ))}
 
               {isThinking && (
                 <motion.div initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} className="flex justify-start">
@@ -1136,14 +1119,14 @@ export function PracticeSection() {
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
-          className="absolute inset-0 z-30 flex items-center justify-center bg-black/60 backdrop-blur-sm p-6"
+          className="absolute inset-0 z-40 flex items-center justify-center bg-black/60 backdrop-blur-sm p-6 overflow-y-auto"
         >
           <motion.div
             initial={{ opacity: 0, scale: 0.95, y: 10 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.95, y: 10 }}
             transition={{ duration: 0.3, ease: [0.16, 1, 0.3, 1] }}
-            className="bg-surface-card border border-divider rounded-3xl p-8 max-w-sm w-full shadow-2xl text-center"
+            className="bg-surface-card border border-divider rounded-3xl p-8 max-w-sm w-full shadow-2xl text-center relative z-50 my-auto"
           >
             <h3 className="text-lg font-display text-text-primary mb-2">结束对话</h3>
             <p className="text-sm text-text-secondary mb-8 leading-relaxed">
