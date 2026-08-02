@@ -828,42 +828,56 @@ export function PracticeSection() {
         }),
       });
 
-      let discoveryData = null;
-      if (res.ok) {
-        discoveryData = await res.json();
-      }
+      const discoveryData = await res.json().catch(() => null);
 
       // 2.2 归档会话
-      await fetch('/api/sessions', {
+      const archiveRes = await fetch('/api/sessions', {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ sessionId: sessionIdToProcess, userId }),
       });
+      const archiveData = await archiveRes.json().catch(() => null);
+      const archiveConfirmed = archiveRes.ok && archiveData?.success === true;
 
       // 2.3 填充数据到 Modal
-      if (discoveryData && discoveryData.success) {
-        setSummaryData(discoveryData.discovery);
+      if (res.ok && discoveryData && discoveryData.success && discoveryData.discovery) {
+        const warnings = [
+          discoveryData.persistenceWarning,
+          !archiveConfirmed ? '报告已生成并保存，但会话归档未确认。' : null,
+        ].filter(Boolean).join(' ');
+        setSummaryData({
+          ...discoveryData.discovery,
+          report: discoveryData.discovery.report || discoveryData.discovery.reportData || null,
+          persistenceWarning: warnings || undefined,
+        });
       } else if (discoveryData && discoveryData.tooShort) {
         setSummaryData({
           title: '本轮对话过短',
           summary: '你刚才的对话较短，系统无法评估出实质性的语法点。建议下次与 AI 多进行几轮英语交流，帮助我们更好地为你总结并点亮星图哦～',
-          isNotice: true
+          isNotice: true,
+          persistenceWarning: !archiveConfirmed ? '本轮会话归档未确认。' : undefined,
+        });
+      } else if (discoveryData && discoveryData.report) {
+        setSummaryData({
+          report: discoveryData.report,
+          isNotice: false,
+          persistenceWarning: '报告已经生成，但未能确认保存到历史记录；本次关闭后可能无法再次查看。',
         });
       } else {
-        // Fallback if success is false
         setSummaryData({
-          title: '对话圆满结束',
-          summary: '本轮对话已顺利保存，星图数据已成功更新！你可以前往个人画像页面查看你的学习足迹。',
-          isNotice: true
+          title: '结算未确认',
+          summary: '本轮报告没有生成或保存成功，系统不会把它显示成“已归档”。请稍后重新打开这段会话，或再次结束本轮。',
+          isNotice: true,
+          persistenceWarning: !archiveConfirmed ? '报告与会话归档都未确认成功。' : '会话已归档，但报告未确认保存。',
         });
       }
     } catch (err) {
       console.error('Error during async ending session:', err);
-      // Fallback on error
       setSummaryData({
-        title: '对话已成功结束',
-        summary: '网络请求超时，但你的学习对话数据已安全归档。你可以稍后在个人画像中查看最新的星图点亮进度！',
-        isNotice: true
+        title: '结算未确认',
+        summary: '网络请求中断，系统无法确认本轮报告或会话是否已经保存。请稍后重新打开这段会话检查。',
+        isNotice: true,
+        persistenceWarning: '未收到服务器的成功确认，因此没有把本轮显示为已归档。',
       });
     }
   };
