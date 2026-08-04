@@ -14,6 +14,7 @@ export interface SessionReportMessageInput {
   created_at?: string | null
   createdAt?: string | null
 }
+
 export interface SessionReportErrorInput {
   id?: string | null
   original_text?: string | null
@@ -373,3 +374,4 @@ export function createSessionReport(input: {
     narrative: input.narrative || getFallbackNarrative(input.facts),
   }
 }
+

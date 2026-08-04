@@ -20,8 +20,11 @@ import { englishKnowledgeGraph } from '@/core/knowledge-graph/english-graph'
 import { v4 as uuidv4 } from 'uuid'
 import { checkQuota, incrementUsage } from '@/lib/quota'
 import { LOCAL_TRANSLATION_CHALLENGES, createReviewChallenge, getReviewChallenge, parseLegacyReviewScenario, toLegacyReviewScenario, findBestMatchingChallenge, pickUnusedChallenge, type ReviewChallenge } from '@/lib/review/challenges'
+import { evaluateReviewAnswer } from '@/lib/review/answer-evaluator'
+import { checkpointAfterSuccessfulReview, getReviewCheckpoint, nextReviewIntervalDays } from '@/lib/review/state'
 import { getRequestUserId, requireSessionOwner } from '@/lib/server/session-auth'
 import { extractDeterministicMemory, getActiveMemoryKv, mergeMemoryFacts, parseLlmMemoryJson, type LearnerMemoryKv } from '@/lib/server/learner-memory'
+import { recordCompletedReview } from '@/lib/goal/review-bridge'
 
 
 function getWhyExplanation(errorType: string, original: string = ''): string {
@@ -51,6 +54,207 @@ function getWhyExplanation(errorType: string, original: string = ''): string {
   }
 
   return defaultWhy[errorType] || defaultWhy['expression-chinglish']
+}
+
+// ============================================================
+// Greeting personalization helpers
+// ============================================================
+
+function determineEnglishLevel(errors: unknown[], discoveries: unknown[]): 'A1-A2' | 'B1-B2' | 'C1-C2' {
+  let level: 'A1-A2' | 'B1-B2' | 'C1-C2' = 'A1-A2'
+  if (errors && errors.length > 0) {
+    const errorTypes = errors.map(e => (e as { error_type?: string }).error_type)
+    const errorSeverities = errors.map(e => (e as { severity?: string }).severity)
+    const hasComplexErrors = errorTypes.some(t =>
+      t === 'clause-error' ||
+      t === 'preposition-collocation' ||
+      t === 'vocabulary-misuse'
+    )
+    if (errors.length > 8 || hasComplexErrors) level = 'B1-B2'
+    const hasAdvancedErrors = errorSeverities.some(s => s === 'advanced') || errorTypes.some(t => t === 'style-register')
+    if (hasAdvancedErrors) level = 'C1-C2'
+  }
+  if (discoveries && discoveries.length > 0) {
+    const nodeIds = discoveries.map(d => (d as { knowledge_node_id?: string }).knowledge_node_id)
+    const hasMidNode = nodeIds.some(id =>
+      id === 'opinion-expression' ||
+      id === 'comparing-discussing' ||
+      id === 'storytelling'
+    )
+    const hasHighNode = nodeIds.some(id => id === 'abstract-thinking')
+    if (hasHighNode) level = 'C1-C2'
+    else if (hasMidNode && level === 'A1-A2') level = 'B1-B2'
+  }
+  return level
+}
+
+const GREETING_TOPICS: Array<{ id: string; name: string }> = [
+  { id: 'hobbies', name: 'Hobbies & Free-time activities (what they do on weekends)' },
+  { id: 'movies', name: 'Entertainment (movies, books, music)' },
+  { id: 'travel', name: 'Travel & Places (favorite cities, vacation plans)' },
+  { id: 'sports', name: 'Sports & Outdoors (hiking, basketball, working out)' },
+  { id: 'pets', name: 'Pets & Animals (dogs, cats)' },
+  { id: 'weather', name: 'Weather & Seasons (current weather, favorite season)' },
+  { id: 'routines', name: 'Daily routines (morning routines, habits)' },
+  { id: 'goals', name: 'Future plans or goals' },
+  { id: 'food', name: 'Food, drinks, or favorite restaurants' },
+]
+
+// 稳定记忆键 → 开场话题
+const MEMORY_TOPIC_MAP: Record<string, string> = {
+  hobby: 'hobbies',
+  likes: 'hobbies',
+  pet: 'pets',
+  job: 'routines',
+  works_as: 'routines',
+  location: 'travel',
+  from: 'travel',
+  learning_goal: 'goals',
+  studies: 'goals',
+}
+
+// 等级 → 优先话题池
+const LEVEL_TOPICS: Record<'A1-A2' | 'B1-B2' | 'C1-C2', string[]> = {
+  'A1-A2': ['food', 'weather', 'routines', 'hobbies', 'pets'],
+  'B1-B2': ['hobbies', 'movies', 'travel', 'sports', 'routines', 'goals'],
+  'C1-C2': ['travel', 'goals', 'movies', 'sports', 'hobbies'],
+}
+
+function selectGreetingTopic(params: {
+  level: 'A1-A2' | 'B1-B2' | 'C1-C2'
+  activeMemoryKv: Record<string, string>
+  lastSessionTopicHint: string
+  sessionId: string
+  userContextPrompt?: string
+}): { id: string; name: string } {
+  const { level, activeMemoryKv, lastSessionTopicHint, sessionId, userContextPrompt } = params
+
+  // 1. 记忆驱动：若有稳定个人事实，直接选相关话题（如养猫 → pets）
+  if (activeMemoryKv) {
+    for (const [memoryKey, topicId] of Object.entries(MEMORY_TOPIC_MAP)) {
+      if (activeMemoryKv[memoryKey]) {
+        const matched = GREETING_TOPICS.find(t => t.id === topicId)
+        if (matched) return matched
+      }
+    }
+  }
+
+  // 2. 食物避让：上下文提过食物相关，排除 food 话题
+  const hasFoodContext = /coffee|sugar|food|eat|drink|dinner|lunch|breakfast|restaurant|cafe/i.test(userContextPrompt || '')
+  const basePool = hasFoodContext ? GREETING_TOPICS.filter(t => t.id !== 'food') : GREETING_TOPICS
+
+  // 3. 等级优先池 ∩ 排除上局话题
+  const preferred = LEVEL_TOPICS[level] || LEVEL_TOPICS['A1-A2']
+  let pool = basePool.filter(t => preferred.includes(t.id))
+  const lastTopicLower = (lastSessionTopicHint || '').toLowerCase()
+  if (lastTopicLower) {
+    const filtered = pool.filter(t => !lastTopicLower.includes(t.name.toLowerCase().split('(')[0].trim()))
+    if (filtered.length > 0) pool = filtered
+  }
+  if (pool.length === 0) pool = basePool
+
+  // 4. 池内确定性轮换（同 sessionId 恒等，可复现）
+  let hash = 0
+  for (let i = 0; i < sessionId.length; i++) {
+    hash = sessionId.charCodeAt(i) + ((hash << 5) - hash)
+  }
+  return pool[Math.abs(hash) % pool.length]
+}
+
+function getLevelConstraint(level: 'A1-A2' | 'B1-B2' | 'C1-C2'): string {
+  if (level === 'A1-A2') {
+    return `- The user is at beginner level (A1-A2). CRITICAL:
+  * Use ONLY the simplest everyday vocabulary (CEFR A2 maximum). Never use abstract, technical, or academic words (e.g. "programming", "software", "philosophy", "environment").
+  * Keep sentences short: 1-2 simple clauses.
+  * Preferred simple topics: food, weather, daily routine, simple hobbies, family.
+  * Example opening: "Hi! I had milk and bread for breakfast today. What did you eat for breakfast?"`
+  }
+  if (level === 'B1-B2') {
+    return `- The user is at intermediate level (B1-B2).
+  * You may use CET-4/6 vocabulary and moderately abstract words.
+  * Topics can include movies, travel, work/study challenges, personal opinions, city life.
+  * Avoid highly specialized industry jargon.
+  * Example opening: "Hi! I've been looking for some good TV shows to improve my listening. Have you watched anything interesting lately?"`
+  }
+  return `- The user is at advanced level (C1-C2).
+  * Use IELTS/TOEFL vocabulary and sophisticated, logical sentence structures.
+  * Topics can be abstract: technology and society, environment, AI ethics, culture.
+  * Example opening: "Hello! I was just reading about how digital connectivity affects our real-life relationships. Do you think social media makes us more isolated?"`
+}
+
+function buildMemoryHint(activeMemoryKv: Record<string, string>): string {
+  if (!activeMemoryKv || Object.keys(activeMemoryKv).length === 0) return ''
+  const lines: string[] = []
+  if (activeMemoryKv.name) lines.push(`- Name: ${activeMemoryKv.name}`)
+  if (activeMemoryKv.hobby || activeMemoryKv.likes) lines.push(`- Interests: ${activeMemoryKv.hobby || activeMemoryKv.likes}`)
+  if (activeMemoryKv.pet) lines.push(`- Has a pet: ${activeMemoryKv.pet}`)
+  if (activeMemoryKv.job || activeMemoryKv.works_as) lines.push(`- Occupation: ${activeMemoryKv.job || activeMemoryKv.works_as}`)
+  if (activeMemoryKv.location || activeMemoryKv.from) lines.push(`- From/lives in: ${activeMemoryKv.location || activeMemoryKv.from}`)
+  if (activeMemoryKv.learning_goal) lines.push(`- Learning goal: ${activeMemoryKv.learning_goal}`)
+  if (lines.length === 0) return ''
+  return `### Personal Memory (known facts about the user — weave in naturally, NEVER list them mechanically):\n${lines.join('\n')}`
+}
+
+function buildGreetingEnhancement(params: {
+  userNickname: string | null
+  determinedLevel: 'A1-A2' | 'B1-B2' | 'C1-C2'
+  activeMemoryKv: Record<string, string>
+  lastSessionTopicHint: string
+  langPref: 'chinese' | 'balanced' | 'english'
+  isNewUser: boolean
+}): string {
+  const { userNickname, determinedLevel, activeMemoryKv, lastSessionTopicHint, langPref, isNewUser } = params
+  const langRule = langPref === 'english'
+    ? '- Output in ENGLISH ONLY. Zero Chinese characters.'
+    : langPref === 'balanced'
+    ? '- Chat in English. For genuinely tricky words, add a SHORT (1-3 word) Chinese hint in brackets like "(电影)". Grammar explanations in simple English first.'
+    : '- Chat in English. Add short Chinese word hints in brackets for key vocabulary. Chinese explanations are welcome for grammar.'
+  return `
+## GREETING MODE — CURRENT SCENE (this is the VERY FIRST message)
+You are opening a brand-new free conversation with the user. Follow these rules, overriding any conflicting generic instructions above:
+
+### Who is the user
+${userNickname ? `- Greet them by name "${userNickname}" naturally.` : '- You do not know their name yet. If natural, ask once.'}
+- ${isNewUser ? 'This appears to be a NEW user. Introduce yourself briefly as their English conversation partner.' : 'This is a RETURNING user. Greet them warmly like an old friend who remembers them.'}
+${buildMemoryHint(activeMemoryKv)}
+
+### Level fitting (i+1)
+${getLevelConstraint(determinedLevel)}
+
+### Language rules
+${langRule}
+
+### Hard constraints
+- Keep it brief: at most 2-3 sentences.
+- Ask exactly ONE simple question about the assigned topic.
+- NEVER say "CEFR", "level", "A1", "B1", "based on your records", "according to your profile", or any system-like phrasing.
+${lastSessionTopicHint ? `- The user's last conversation was about: "${lastSessionTopicHint}". Do NOT reopen that topic — pick a completely fresh angle.` : ''}`
+}
+
+function buildGreetingActionPrompt(params: {
+  userNickname: string | null
+  determinedLevel: 'A1-A2' | 'B1-B2' | 'C1-C2'
+  selectedTopicName: string
+  isNewUser: boolean
+}): string {
+  const { userNickname, determinedLevel, selectedTopicName, isNewUser } = params
+  const levelHint = determinedLevel === 'A1-A2'
+    ? 'Since the user is at beginner level, keep your sentence structure and vocabulary extremely simple (CEFR A2 max).'
+    : determinedLevel === 'B1-B2'
+    ? 'Adjust your vocabulary and complexity to B1-B2 level.'
+    : 'Adjust your vocabulary and complexity to C1-C2 level.'
+  return `You are starting a Free Conversation session with the user.
+You MUST open with this topic: "${selectedTopicName}".
+
+Greeting guidelines:
+- ${isNewUser
+    ? (userNickname
+      ? `Introduce yourself briefly as their English partner. Greet them by nickname "${userNickname}" (e.g. "Hi ${userNickname}!"). Do NOT ask for their name.`
+      : 'Introduce yourself briefly as their English partner. Ask for their name.')
+    : `Greet them warmly like an old friend who remembers them${userNickname ? `, using their nickname "${userNickname}"` : ''}. Naturally refer to something from their past conversation without sounding like a system.`}
+- Ask exactly ONE friendly question about the topic to start the chat.
+- If the topic is not about food, do NOT mention coffee, sugar, food, or restaurants.
+- ${levelHint}`
 }
 
 function editDistance(a: string, b: string): number {
@@ -242,7 +446,7 @@ export async function POST(request: Request) {
         const targetId = reviewRecordId || (specificIdMatch && specificIdMatch[1])
 
         if (targetId) {
-          const { data: errRecord } = await selectErrorRecordById(supabase, targetId)
+          const { data: errRecord } = await selectErrorRecordById(supabase, targetId, effectiveUserId)
           
           if (errRecord) {
             if (reviewScenario && !errRecord.review_scenario) {
@@ -266,6 +470,8 @@ export async function POST(request: Request) {
             review_challenge: reviewChallenge || null,
             error_type: 'expression-chinglish',
             error_pattern: reviewStage === 1 ? ':stage-1' : ':stage-0',
+            review_checkpoint: reviewStage === 1 ? 'transfer' : 'correction',
+            review_goal_sync_pending: false,
             _payloadOnly: true,
           }
           globalNodeErrors = [targetErrorToReview]
@@ -281,8 +487,11 @@ export async function POST(request: Request) {
         }
 
         if (targetErrorToReview) {
-          const pattern = targetErrorToReview.error_pattern || ''
-          const dbStage = pattern.endsWith(':stage-1') ? 1 : 0
+          if (targetErrorToReview.review_goal_sync_pending === true && !targetErrorToReview._payloadOnly) {
+            await syncPendingReviewGoal(supabase, targetErrorToReview, effectiveUserId)
+          }
+          const dbCheckpoint = getReviewCheckpoint(targetErrorToReview)
+          const dbStage = dbCheckpoint === 'transfer' ? 1 : 0
           const isPayloadOnlyRecord = targetErrorToReview._payloadOnly === true
           targetErrorStage = isPayloadOnlyRecord && typeof reviewStage === 'number' ? reviewStage : dbStage
           targetErrorTypeFriendly = getFriendlyErrorName(targetErrorToReview.error_type)
@@ -439,33 +648,7 @@ export async function POST(request: Request) {
 
     if (isEnglish) {
       // 1.8.1 确定用户水平等级
-      if (globalNodeErrors && globalNodeErrors.length > 0) {
-        const hasComplexErrors = globalNodeErrors.some(e => 
-          e.error_type === 'clause-error' || 
-          e.error_type === 'preposition-collocation' || 
-          e.error_type === 'vocabulary-misuse'
-        )
-        if (globalNodeErrors.length > 8 || hasComplexErrors) {
-          determinedLevel = 'B1-B2'
-        }
-        const hasAdvancedErrors = globalNodeErrors.some(e => e.severity === 'advanced' || e.error_type === 'style-register')
-        if (hasAdvancedErrors) {
-          determinedLevel = 'C1-C2'
-        }
-      }
-      if (globalNodeDiscoveries && globalNodeDiscoveries.length > 0) {
-        const hasMidNode = globalNodeDiscoveries.some(d => 
-          d.knowledge_node_id === 'opinion-expression' || 
-          d.knowledge_node_id === 'comparing-discussing' || 
-          d.knowledge_node_id === 'storytelling'
-        )
-        const hasHighNode = globalNodeDiscoveries.some(d => d.knowledge_node_id === 'abstract-thinking')
-        if (hasHighNode) {
-          determinedLevel = 'C1-C2'
-        } else if (hasMidNode && determinedLevel === 'A1-A2') {
-          determinedLevel = 'B1-B2'
-        }
-      }
+      determinedLevel = determineEnglishLevel(globalNodeErrors, globalNodeDiscoveries)
 
       // 1.8.2 分流路由判断
       const lowercaseUserMsg = userMessage.trim().toLowerCase()
@@ -478,28 +661,15 @@ export async function POST(request: Request) {
 
       if (isGreeting) {
         expertType = 'greeting'
-        
-        // 获取开场白话题
-        const topics = [
-          { id: 'hobbies', name: 'Hobbies & Free-time activities (what they do on weekends)' },
-          { id: 'movies', name: 'Entertainment (movies, books, music)' },
-          { id: 'travel', name: 'Travel & Places (favorite cities, vacation plans)' },
-          { id: 'sports', name: 'Sports & Outdoors (hiking, basketball, working out)' },
-          { id: 'pets', name: 'Pets & Animals (dogs, cats)' },
-          { id: 'weather', name: 'Weather & Seasons (current weather, favorite season)' },
-          { id: 'routines', name: 'Daily routines (morning routines, habits)' },
-          { id: 'goals', name: 'Future plans or goals' },
-          { id: 'food', name: 'Food, drinks, or favorite restaurants' }
-        ]
-        const hasFoodContext = /coffee|sugar|food|eat|drink|dinner|lunch|breakfast|restaurant|cafe/i.test(userContextPrompt)
-        const availableTopics = hasFoodContext ? topics.filter(t => t.id !== 'food') : topics
-        
-        let hash = 0
-        for (let i = 0; i < sessionId.length; i++) {
-          hash = sessionId.charCodeAt(i) + ((hash << 5) - hash)
-        }
-        const selectedTopic = availableTopics[Math.abs(hash) % availableTopics.length]
-        selectedTopicName = selectedTopic ? selectedTopic.name : 'Hobbies'
+
+        // 获取开场白话题 — 记忆+等级驱动，而非纯随机
+        selectedTopicName = selectGreetingTopic({
+          level: determinedLevel,
+          activeMemoryKv,
+          lastSessionTopicHint,
+          sessionId,
+          userContextPrompt,
+        }).name
       } else if (isSimpleChat && localErrorsCount === 0 && userWordCount < 8) {
         expertType = 'lite_chat'
       } else {
@@ -803,35 +973,7 @@ Ask only one challenge. Keep it encouraging.${showChooseLangHint ? '\n\n⚠️ I
 
           const isSimpleGreeting = processedUserMessage.split(/\s+/).length < 5 && !processedUserMessage.includes('?')
 
-          determinedLevel = 'A1-A2'
-          if (globalNodeErrors && globalNodeErrors.length > 0) {
-            const hasComplexErrors = globalNodeErrors.some(e => 
-              e.error_type === 'clause-error' || 
-              e.error_type === 'preposition-collocation' || 
-              e.error_type === 'vocabulary-misuse'
-            )
-            if (globalNodeErrors.length > 8 || hasComplexErrors) {
-              determinedLevel = 'B1-B2'
-            }
-            const hasAdvancedErrors = globalNodeErrors.some(e => e.severity === 'advanced' || e.error_type === 'style-register')
-            if (hasAdvancedErrors) {
-              determinedLevel = 'C1-C2'
-            }
-          }
-
-          if (globalNodeDiscoveries && globalNodeDiscoveries.length > 0) {
-            const hasMidNode = globalNodeDiscoveries.some(d => 
-              d.knowledge_node_id === 'opinion-expression' || 
-              d.knowledge_node_id === 'comparing-discussing' || 
-              d.knowledge_node_id === 'storytelling'
-            )
-            const hasHighNode = globalNodeDiscoveries.some(d => d.knowledge_node_id === 'abstract-thinking')
-            if (hasHighNode) {
-              determinedLevel = 'C1-C2'
-            } else if (hasMidNode && determinedLevel === 'A1-A2') {
-              determinedLevel = 'B1-B2'
-            }
-          }
+          determinedLevel = determineEnglishLevel(globalNodeErrors, globalNodeDiscoveries)
 
           let levelPrompt = ''
           if (determinedLevel === 'A1-A2') {
@@ -869,56 +1011,15 @@ Ask only one challenge. Keep it encouraging.${showChooseLangHint ? '\n\n⚠️ I
             : ''
 
           if (userMessage === '[INIT_FREE_CONVERSATION]') {
-            const topics = [
-              { id: 'hobbies', name: 'Hobbies & Free-time activities (what they do on weekends)' },
-              { id: 'movies', name: 'Entertainment (movies, books, music)' },
-              { id: 'travel', name: 'Travel & Places (favorite cities, vacation plans)' },
-              { id: 'sports', name: 'Sports & Outdoors (hiking, basketball, working out)' },
-              { id: 'pets', name: 'Pets & Animals (dogs, cats)' },
-              { id: 'weather', name: 'Weather & Seasons (current weather, favorite season)' },
-              { id: 'routines', name: 'Daily routines (morning routines, habits)' },
-              { id: 'goals', name: 'Future plans or goals' },
-              { id: 'food', name: 'Food, drinks, or favorite restaurants' }
-            ]
-            
-            const hasFoodContext = /coffee|sugar|food|eat|drink|dinner|lunch|breakfast|restaurant|cafe/i.test(userContextPrompt)
-            const availableTopics = hasFoodContext ? topics.filter(t => t.id !== 'food') : topics
-            
-            let hash = 0
-            for (let i = 0; i < sessionId.length; i++) {
-              hash = sessionId.charCodeAt(i) + ((hash << 5) - hash)
-            }
-            const selectedTopic = availableTopics[Math.abs(hash) % availableTopics.length]
-            
-            determinedLevel = 'A1-A2'
-            if (globalNodeErrors && globalNodeErrors.length > 0) {
-              const hasComplexErrors = globalNodeErrors.some(e => 
-                e.error_type === 'clause-error' || 
-                e.error_type === 'preposition-collocation' || 
-                e.error_type === 'vocabulary-misuse'
-              )
-              if (globalNodeErrors.length > 8 || hasComplexErrors) {
-                determinedLevel = 'B1-B2'
-              }
-              const hasAdvancedErrors = globalNodeErrors.some(e => e.severity === 'advanced' || e.error_type === 'style-register')
-              if (hasAdvancedErrors) {
-                determinedLevel = 'C1-C2'
-              }
-            }
+            const selectedTopic = selectGreetingTopic({
+              level: determinedLevel,
+              activeMemoryKv,
+              lastSessionTopicHint,
+              sessionId,
+              userContextPrompt,
+            })
 
-            if (globalNodeDiscoveries && globalNodeDiscoveries.length > 0) {
-              const hasMidNode = globalNodeDiscoveries.some(d => 
-                d.knowledge_node_id === 'opinion-expression' || 
-                d.knowledge_node_id === 'comparing-discussing' || 
-                d.knowledge_node_id === 'storytelling'
-              )
-              const hasHighNode = globalNodeDiscoveries.some(d => d.knowledge_node_id === 'abstract-thinking')
-              if (hasHighNode) {
-                determinedLevel = 'C1-C2'
-              } else if (hasMidNode && determinedLevel === 'A1-A2') {
-                determinedLevel = 'B1-B2'
-              }
-            }
+            determinedLevel = determineEnglishLevel(globalNodeErrors, globalNodeDiscoveries)
 
             let levelHint = ''
             if (determinedLevel === 'A1-A2') {
@@ -928,87 +1029,7 @@ Ask only one challenge. Keep it encouraging.${showChooseLangHint ? '\n\n⚠️ I
             } else {
               levelHint = `\n- Adjust vocabulary and complexity to C1-C2 level.`
             }
-            
-            actionPrompt = `You are starting a Free Conversation session with the user.
-Please choose a fresh, engaging, and friendly starter topic to kick off the conversation.
-You MUST choose this specific topic: "${selectedTopic.name}".
 
-Greeting prompt guidelines based on the "context_summary" in COACHING_CONTEXT:
-- If context_summary is null/empty (New User):
-  * Introduce yourself briefly as their English partner (remember to state we are doing Free Conversation).
-  * ${userNickname ? `Greet the user by their nickname "${userNickname}" (e.g. "Hi ${userNickname}!"). Do NOT ask for their name.` : 'Ask for their name.'}
-  * DO NOT use pre-established greeting like "how is your day today" or assume you already know them.
-  * Connect naturally to the starter topic in 2-3 sentences.
-- If context_summary has content (Returning User):
-  * Greet them warmly like an old friend who remembers them${userNickname ? `, using their nickname "${userNickname}"` : ''}.
-  * Naturally refer to a past scenario, weakness, or topic (as detailed in context_summary), but make it sound conversational (e.g., "I was thinking about our chat on..." or "Last time we talked about...").
-  * DO NOT use system-like phrases like "according to your records" or "based on your profile".
-  * Keep it concise (at most 2-3 sentences).
-
-- Ask exactly ONE friendly question about this topic to start the chat.
-- If the topic is not about food, DO NOT mention coffee, sugar, Americano, or food. Keep it completely fresh! ${levelHint}`
-          } else {
-            if (userMessage === '[INIT_FREE_CONVERSATION]') {
-            const topics = [
-              { id: 'hobbies', name: 'Hobbies & Free-time activities (what they do on weekends)' },
-              { id: 'movies', name: 'Entertainment (movies, books, music)' },
-              { id: 'travel', name: 'Travel & Places (favorite cities, vacation plans)' },
-              { id: 'sports', name: 'Sports & Outdoors (hiking, basketball, working out)' },
-              { id: 'pets', name: 'Pets & Animals (dogs, cats)' },
-              { id: 'weather', name: 'Weather & Seasons (current weather, favorite season)' },
-              { id: 'routines', name: 'Daily routines (morning routines, habits)' },
-              { id: 'goals', name: 'Future plans or goals' },
-              { id: 'food', name: 'Food, drinks, or favorite restaurants' }
-            ]
-            
-            const hasFoodContext = /coffee|sugar|food|eat|drink|dinner|lunch|breakfast|restaurant|cafe/i.test(userContextPrompt)
-            const availableTopics = hasFoodContext ? topics.filter(t => t.id !== 'food') : topics
-            
-            let hash = 0
-            for (let i = 0; i < sessionId.length; i++) {
-              hash = sessionId.charCodeAt(i) + ((hash << 5) - hash)
-            }
-            const selectedTopic = availableTopics[Math.abs(hash) % availableTopics.length]
-            
-            determinedLevel = 'A1-A2'
-            if (globalNodeErrors && globalNodeErrors.length > 0) {
-              const hasComplexErrors = globalNodeErrors.some(e => 
-                e.error_type === 'clause-error' || 
-                e.error_type === 'preposition-collocation' || 
-                e.error_type === 'vocabulary-misuse'
-              )
-              if (globalNodeErrors.length > 8 || hasComplexErrors) {
-                determinedLevel = 'B1-B2'
-              }
-              const hasAdvancedErrors = globalNodeErrors.some(e => e.severity === 'advanced' || e.error_type === 'style-register')
-              if (hasAdvancedErrors) {
-                determinedLevel = 'C1-C2'
-              }
-            }
-
-            if (globalNodeDiscoveries && globalNodeDiscoveries.length > 0) {
-              const hasMidNode = globalNodeDiscoveries.some(d => 
-                d.knowledge_node_id === 'opinion-expression' || 
-                d.knowledge_node_id === 'comparing-discussing' || 
-                d.knowledge_node_id === 'storytelling'
-              )
-              const hasHighNode = globalNodeDiscoveries.some(d => d.knowledge_node_id === 'abstract-thinking')
-              if (hasHighNode) {
-                determinedLevel = 'C1-C2'
-              } else if (hasMidNode && determinedLevel === 'A1-A2') {
-                determinedLevel = 'B1-B2'
-              }
-            }
-
-            let levelHint = ''
-            if (determinedLevel === 'A1-A2') {
-              levelHint = `\n- Since the user's level is entry (A1-A2), keep your sentence structure and vocabulary extremely simple (CEFR A2 max).`
-            } else if (determinedLevel === 'B1-B2') {
-              levelHint = `\n- Adjust vocabulary and complexity to B1-B2 level.`
-            } else {
-              levelHint = `\n- Adjust vocabulary and complexity to C1-C2 level.`
-            }
-            
             actionPrompt = `You are starting a Free Conversation session with the user.
 Please choose a fresh, engaging, and friendly starter topic to kick off the conversation.
 You MUST choose this specific topic: "${selectedTopic.name}".
@@ -1033,7 +1054,6 @@ Greeting prompt guidelines based on the "context_summary" in COACHING_CONTEXT:
 如果用户的消息很短，问一个开放式问题让他们展开。如果用户已经说了一些内容，追问更多细节。
 每次只问一个问题。用自然的、口语化的英语。
 如果用户的表达中有语法或词汇错误，不要直接指出来——用 recast（隐性纠错），在你的回复中自然地使用正确的形式。${errorHintFirst}${memoryBasedTopicPrompt}`
-          }
           }
         }
       } else {
@@ -1230,27 +1250,14 @@ ${conversationSoFar}
 ⚠️ 重要：用户已选择继续自由聊天，绝对不要给出任何练习任务或 challenge。不要以 "Here's a small challenge" 开头。
 只需继续自然对话：基于用户的回答追问更多细节，让他们多表达。使用 recast 纠正错误。每次只问一个问题。${errorHint}${levelHint}`
       } else if (userMessage === '[INIT_FREE_CONVERSATION]') {
-        const topics = [
-          { id: 'hobbies', name: 'Hobbies & Free-time activities (what they do on weekends)' },
-          { id: 'movies', name: 'Entertainment (movies, books, music)' },
-          { id: 'travel', name: 'Travel & Places (favorite cities, vacation plans)' },
-          { id: 'sports', name: 'Sports & Outdoors (hiking, basketball, working out)' },
-          { id: 'pets', name: 'Pets & Animals (dogs, cats)' },
-          { id: 'weather', name: 'Weather & Seasons (current weather, favorite season)' },
-          { id: 'routines', name: 'Daily routines (morning routines, habits)' },
-          { id: 'goals', name: 'Future plans or goals' },
-          { id: 'food', name: 'Food, drinks, or favorite restaurants' }
-        ]
-        
-        const hasFoodContext = /coffee|sugar|food|eat|drink|dinner|lunch|breakfast|restaurant|cafe/i.test(userContextPrompt)
-        const availableTopics = hasFoodContext ? topics.filter(t => t.id !== 'food') : topics
-        
-        let hash = 0
-        for (let i = 0; i < sessionId.length; i++) {
-          hash = sessionId.charCodeAt(i) + ((hash << 5) - hash)
-        }
-        const selectedTopic = availableTopics[Math.abs(hash) % availableTopics.length]
-        
+        const selectedTopic = selectGreetingTopic({
+          level: determinedLevel,
+          activeMemoryKv,
+          lastSessionTopicHint,
+          sessionId,
+          userContextPrompt,
+        })
+
         actionPrompt = `You are starting a brand new Free Conversation session with the user.
 Please choose a fresh, engaging, and friendly starter topic to kick off the conversation.
 You MUST choose this specific topic: "${selectedTopic.name}".
@@ -1343,7 +1350,7 @@ ${conversationSoFar}
     }
 
     // 每个语言模式追加统一的结构化输出格式指令
-    let langEnforcementSuffix = isEnglishPref
+    const langEnforcementSuffix = isEnglishPref
       ? '\n\n## OUTPUT LANGUAGE — ENGLISH ONLY\nYour entire user-facing response must be in English only. Zero Chinese characters outside of machine control tags like [CORRECTED: ...], [HINT: ...], [RESOLVED: ...]. Machine control tags in square brackets are backend metadata and are exempt from the zero-Chinese rule.'
       : isBalancedPref
       ? `\n\n## OUTPUT FORMAT — BALANCED\n${isReviewMode ? 'CRITICAL REVIEW MODE INSTRUCTION: Do NOT reveal the correct English translation or exact answer in brackets! ONLY provide the Chinese scenario prompt for translation.\n[English greeting]\n[English translation challenge]' : (userMessage === 'I am ready to review.' ? 'Your response MUST follow this structure:\n[English greeting]\n(提示：用中文解释错题病因与改正思路) — a clear Chinese explanation in brackets\n[English rewrite challenge]' : 'Your response must include these elements (in order):\n[English greeting/conversation]\n(提示：中文语法提示) — a short Chinese hint in brackets\n[English challenge/question]')}${isReviewMode ? '\n[RESOLVED: ' + (targetErrorToReview ? targetErrorToReview.original_text : '') + '] — (CRITICAL: Only append this if the user successfully corrected the error (Stage 1) or correctly applied the rule under the new scenario (Stage 2))' : ''}\n\nYou MUST follow this order.`
@@ -1385,22 +1392,32 @@ ${conversationSoFar}
 
     // --- 5.6 门控路由重写 System Prompt (MoE Gating prompt overrides) ---
     if (isEnglish && expertType === 'greeting') {
-      const hintLangInstruction = isEnglishPref
-        ? 'English only'
-        : isBalancedPref
-        ? 'English conversation with short Chinese word/phrase translations in brackets (e.g. "(电影)") for tricky words.'
-        : 'English reply with a short Chinese explanation if needed.'
-      
-      finalSystemPromptWithContext = `You are a warm, encouraging English learning companion (acting as a "Thinking Partner") welcoming user ${userNickname || 'learner'}.
-User level: ${determinedLevel}.
-Current conversation topic: "${selectedTopicName}".
+      // 保留已构建的基础系统提示（MTM 人设、教练性格、语言偏好、用户历史上下文、
+      // COACHING_CONTEXT 等），只追加问候场景覆盖层并替换动作指令，
+      // 避免此前"整个系统提示被 5 行 greeting prompt 覆盖"导致的上下文丢失。
+      const isNewUser = !userContextPrompt || userContextPrompt.trim().length === 0
 
-Instructions:
-1. Warmly welcome the user. Keep it natural and simple, fitting the ${determinedLevel} level.
-2. Ask exactly ONE engaging question related to the topic "${selectedTopicName}" to start the conversation.
-3. Keep your response extremely brief: maximum 2-3 sentences.
-4. Output language: ${hintLangInstruction}
-5. Do NOT mention "CEFR", "gating", "level", or "router" under any circumstances.`
+      finalSystemPromptWithContext += '\n\n## SCENE OVERRIDE — GREETING MODE (system-only, overrides conflicting generic instructions):\n' +
+        buildGreetingEnhancement({
+          userNickname,
+          determinedLevel,
+          activeMemoryKv,
+          lastSessionTopicHint,
+          langPref: effectivePref,
+          isNewUser,
+        })
+
+      // 替换掉通用的对话 actionPrompt，改为问候专用指令
+      finalSystemPromptWithContext = finalSystemPromptWithContext.replace(
+        /## CURRENT SYSTEM ACTION INSTRUCTION[\s\S]*$/,
+        '## CURRENT SYSTEM ACTION INSTRUCTION (SYSTEM ONLY - HIDDEN FROM USER):\n' +
+        buildGreetingActionPrompt({
+          userNickname,
+          determinedLevel,
+          selectedTopicName,
+          isNewUser,
+        })
+      )
 
       if (finalUserContent === '[INIT_FREE_CONVERSATION]') {
         finalUserContent = 'Hello!'
@@ -1426,6 +1443,7 @@ Instructions:
     let isStage0Passed = false
     let isResolved = false
     let isLocalReviewResponse = false
+    let goalSyncPending = false
     let localAiResponse = ''
 
     if (isReviewMode && targetErrorToReview) {
@@ -1449,7 +1467,7 @@ Instructions:
           const isLegacyStatic = !persistedChallenge && (!rawScenario || /开灯|关灯|light|喜欢学英语|打篮球|basketball/i.test(rawScenario))
           if (isLegacyStatic) {
             rawScenario = `【新场景挑战】请用英文翻译以下句子：“${matched.cn}” | ${matched.en}`
-            await safeUpdateErrorRecord(supabase, targetErrorToReview.id, {
+            await safeUpdateErrorRecord(supabase, targetErrorToReview.id, effectiveUserId, {
               review_scenario: rawScenario,
               used_challenges: [...(targetErrorToReview.used_challenges || []), matched.cn],
             })
@@ -1602,6 +1620,11 @@ ${skeleton}
             Jaccard = 0.85
           }
         }
+
+        // 本地语义容错：允许缩写、短语搭配和词形变化，不增加新的外部数据传输。
+        if (evaluateReviewAnswer(userMessage, [corrected]).passed) {
+          Jaccard = Math.max(Jaccard, 0.82)
+        }
         
         if (Jaccard >= 0.8) {
           isStage0Passed = true
@@ -1612,8 +1635,12 @@ ${skeleton}
           let isDynamicChallenge = false
 
           // 优先尝试大模型实时动态定制全新场景考题（100% 动态千人千面，零重复死题）
-          try {
-            const provider = getCachedProvider()
+          // Review mode stays deterministic and offline by default. Dynamic
+          // challenge generation is opt-in so a slow provider cannot block
+          // the user's first review response.
+          if (process.env.LEARNINY_REVIEW_DYNAMIC_CHALLENGE === 'true') {
+            try {
+              const provider = getCachedProvider()
             const dynamicPrompt = `你是一位英语教育专家。用户刚刚纠正了错句：“${orig}” -> 正确表达：“${corrected}”（薄弱点：${typeName}）。
 请为用户实时出一条100%全新的【第二关场景翻译挑战考题】。
 要求：
@@ -1638,8 +1665,9 @@ ${skeleton}
                 isDynamicChallenge = true
               }
             }
-          } catch (e) {
-            console.error('[AI Dynamic Scenario Generation Failed, fallback to match]:', e)
+            } catch (e) {
+              console.error('[AI Dynamic Scenario Generation Failed, fallback to match]:', e)
+            }
           }
 
           // 兜底退回本地主题匹配算法（防线 2：排除已用过的题目）
@@ -1653,9 +1681,10 @@ ${skeleton}
             challengeEn = challenge.en
           }
           
-          // 更新数据库，将错句推进到 stage-1，存储挑战题目与对应的正确翻译
-          // 注意：review_scenario 同时存储中文场景 | 英文答案（用 | 分隔），corrected_text 保留原始正确句不被覆写
-          const newPattern = `${targetErrorToReview.error_pattern || ''}:stage-1`
+          // 更新数据库，将错句推进到第二关，存储挑战题目与对应的正确翻译。
+          // review_checkpoint 是新状态来源；error_pattern 后缀暂时保留给旧版本兼容。
+          const basePattern = (targetErrorToReview.error_pattern || '').replace(/:stage-1$/, '')
+          const newPattern = `${basePattern}:stage-1`
           const reviewScenarioWithAnswer = `${challengeCn} | ${challengeEn}`
           const reviewChallenge = createReviewChallenge(
             challengeCn.replace(/^【新场景挑战】请用英文翻译以下句子：[“"]?/, '').replace(/[”"]?$/, '').trim(),
@@ -1664,8 +1693,9 @@ ${skeleton}
           )
           createdReviewScenario = reviewScenarioWithAnswer
           createdReviewChallenge = reviewChallenge
-          await safeUpdateErrorRecord(supabase, targetErrorToReview.id, {
+            await safeUpdateErrorRecord(supabase, targetErrorToReview.id, effectiveUserId, {
             error_pattern: newPattern,
+            review_checkpoint: 'transfer',
             review_scenario: reviewScenarioWithAnswer,
             review_challenge: reviewChallenge,
             used_challenges: [...(targetErrorToReview.used_challenges || []), localFallbackCn].filter(Boolean),
@@ -1761,7 +1791,7 @@ ${whyReason0}
 
         const reviewChallengeData = getReviewChallenge(targetErrorToReview)
         const challengeAnswer = reviewChallengeData?.reference_answers[0] || matched.en
-        let correctOptions = reviewChallengeData?.reference_answers.length
+        const correctOptions = reviewChallengeData?.reference_answers.length
           ? [...reviewChallengeData.reference_answers]
           : [challengeAnswer]
         if (matched.alternatives) {
@@ -1802,23 +1832,20 @@ ${whyReason0}
           }
         }
 
-        console.log('[Local Review Eval Stage 1]', { maxJaccard, bestOption, correctOptions, wordsAttempt })
+        const localReviewEvaluation = evaluateReviewAnswer(userMessage, correctOptions)
+        if (localReviewEvaluation.passed && maxJaccard < 0.8) {
+          bestOption = localReviewEvaluation.bestAnswer || bestOption
+        }
+        const reviewAnswerAccepted = maxJaccard >= 0.8 || localReviewEvaluation.passed
+
+        console.log('[Local Review Eval Stage 1]', { maxJaccard, localScore: localReviewEvaluation.score, reviewAnswerAccepted, bestOption, correctOptions, wordsAttempt })
         
-        if (maxJaccard >= 0.8) {
+        if (reviewAnswerAccepted) {
           // 第二关通过：提升掌握度，计算 1天、3天、7天 间隔复习时间
           const currentMastery = typeof targetErrorToReview.mastery_level === 'number' ? targetErrorToReview.mastery_level : 0
           const newMastery = currentMastery + 1
-          let isFullyMastered = false
-          let daysToNextReview = 1
-
-          if (newMastery === 1) {
-            daysToNextReview = 1 // 1 天后复习
-          } else if (newMastery === 2) {
-            daysToNextReview = 3 // 3 天后复习
-          } else if (newMastery >= 3) {
-            daysToNextReview = 7 // 7 天后彻底归档
-            isFullyMastered = true
-          }
+          const isFullyMastered = newMastery >= 3
+          const daysToNextReview = nextReviewIntervalDays(newMastery)
 
           const nextReviewAt = new Date(Date.now() + daysToNextReview * 24 * 60 * 60 * 1000).toISOString()
           const updates: any = {
@@ -1826,19 +1853,48 @@ ${whyReason0}
             next_review_at: nextReviewAt,
             last_reviewed_at: new Date().toISOString(),
             noted_by_user: isFullyMastered,
+            review_checkpoint: checkpointAfterSuccessfulReview(newMastery),
+            review_goal_sync_pending: false,
           }
 
           if (!isFullyMastered) {
-            // 重置 stage 标记，使下一次复习（1天/3天/7天后）重新从 Stage 0 开始并在全新场景下测试
+            // 本轮已经完成；下一次到期时从第一关重新开始。
             const basePattern = (targetErrorToReview.error_pattern || '').replace(/:stage-1$/, '')
             updates.error_pattern = basePattern
             updates.review_challenge = null
           }
 
-          const { error: updateErr } = await safeUpdateErrorRecord(supabase, targetErrorToReview.id, updates)
+          const { error: updateErr } = await safeUpdateErrorRecord(supabase, targetErrorToReview.id, effectiveUserId, updates)
           if (updateErr) {
             console.error('[Error Records Update Failed]:', updateErr)
             throw new Error(`Database update failed: ${updateErr.message}`)
+          }
+
+          if (!targetErrorToReview._payloadOnly) {
+            const reviewNodeId = await resolveReviewSourceNodeId(
+              supabase,
+              targetErrorToReview,
+              effectiveUserId,
+            )
+            if (reviewNodeId) {
+              try {
+                const progress = await recordCompletedReview(supabase, {
+                  userId: effectiveUserId,
+                  nodeId: reviewNodeId,
+                })
+                console.log('[Review → Goal] completed review recorded:', progress)
+              } catch (goalError) {
+                // 错题复习已经成功，不要因为目标桥接失败把用户卡在本轮。
+                // 先返回完成结果并保留可观测日志，避免出现“后台已更新、前端却报错”的假失败。
+                goalSyncPending = true
+                console.error('[Review → Goal] review completed but goal progress sync failed:', goalError)
+                await markReviewGoalSyncPending(supabase, targetErrorToReview.id, effectiveUserId)
+              }
+            } else {
+              goalSyncPending = true
+              console.warn('[Review → Goal] source session has no knowledge node; goal progress was not advanced')
+              await markReviewGoalSyncPending(supabase, targetErrorToReview.id, effectiveUserId)
+            }
           }
           isResolved = true
           
@@ -1866,9 +1922,11 @@ ${masteryStatusText}
           // 重置/降低掌握度，并确保其留在当前复习任务中
           const currentMastery = typeof targetErrorToReview.mastery_level === 'number' ? targetErrorToReview.mastery_level : 0
           const demotedMastery = Math.max(0, currentMastery - 1)
-          await safeUpdateErrorRecord(supabase, targetErrorToReview.id, {
+          await safeUpdateErrorRecord(supabase, targetErrorToReview.id, effectiveUserId, {
             mastery_level: demotedMastery,
             next_review_at: new Date().toISOString(),
+            review_checkpoint: 'transfer',
+            review_goal_sync_pending: false,
           })
 
           const cnScenarioForError = reviewChallengeData?.prompt_cn || '请用正确表达回答'
@@ -1907,9 +1965,21 @@ ${masteryStatusText}
           maxTokens: 800,
           temperature: dynamicTemperature,
         })
-        aiResponse = response.content
+        const providerContent = response.content?.trim() || ''
+        if (providerContent) {
+          aiResponse = providerContent
+        } else {
+          console.warn('[AI Chat API] Provider returned an empty response; falling back to Mock.')
+          const fallbackRes = await mockAdapter.chat({
+            systemPrompt: finalSystemPromptWithContext,
+            messages: [{ role: 'user', content: finalUserContent }],
+          })
+          aiResponse = fallbackRes.content?.trim() || ''
+        }
         // 成功调用 DeepSeek API 后，递增当日用量
-        await incrementUsage(effectiveUserId)
+        if (providerContent) {
+          await incrementUsage(effectiveUserId)
+        }
       } catch (chatApiErr: any) {
         console.error('[AI Chat API Error - Falling back to Mock]:', chatApiErr)
         const fallbackRes = await mockAdapter.chat({
@@ -2057,7 +2127,7 @@ ${masteryStatusText}
             console.log('[RESOLVED] Review Mode detected; skip generic noted_by_user update.')
           } else {
             // 本地逻辑直接将该错句完全攻克，打上 noted_by_user 标记
-            const { error: updateErr } = await safeUpdateErrorRecord(supabase, targetErrorToReview.id, { noted_by_user: true })
+            const { error: updateErr } = await safeUpdateErrorRecord(supabase, targetErrorToReview.id, effectiveUserId, { noted_by_user: true })
             if (updateErr) {
               console.error('[Error Records Update Failed]:', updateErr)
               throw new Error(`Database update failed: ${updateErr.message}`)
@@ -2155,6 +2225,8 @@ ${masteryStatusText}
             explanation: `"${userMessage}" 有个${e.errorType}类错误。正确说法是"${normalizedCorrectedText || '...'}"。试着多用几次，你会自然掌握。`,
             review_scenario: scenarioText,
             review_challenge: parseLegacyReviewScenario(scenarioText),
+            review_checkpoint: 'correction',
+            review_goal_sync_pending: false,
           }
         })
         const { error: insertErr } = await safeInsertErrorRecords(supabase, errorInserts)
@@ -2186,6 +2258,8 @@ ${masteryStatusText}
             explanation: `"${userMessage}" 表达不够地道。更自然的说法是"${normalizedCorrectedText}"。英语母语者通常会这样说。`,
             review_scenario: scenarioText,
             review_challenge: parseLegacyReviewScenario(scenarioText),
+            review_checkpoint: 'correction',
+            review_goal_sync_pending: false,
           })
           if (insertErr) {
             console.error('[Error Records LLM Fallback Failed]:', insertErr)
@@ -2308,6 +2382,7 @@ ${masteryStatusText}
       resolvedStage: isStage0Passed ? 1 : (isResolved ? 2 : undefined),
       newReviewScenario: isStage0Passed ? createdReviewScenario : undefined,
       newReviewChallenge: isStage0Passed ? createdReviewChallenge : undefined,
+      goalSyncPending: goalSyncPending || undefined,
       weaknessProfile: weaknessProfileItems,
       targetErrorType: targetErrorTypeFriendly || undefined,
       userWeaknesses: userWeaknesses.length > 0 ? userWeaknesses : undefined,
@@ -2356,6 +2431,26 @@ ${masteryStatusText}
 // ============================================================
 // Safe Database Helper Wrappers (Handles missing remote columns)
 // ============================================================
+const REVIEW_STATE_COLUMNS = ['mastery_level', 'next_review_at', 'last_reviewed_at', 'review_checkpoint', 'review_goal_sync_pending'] as const
+
+function isSchemaColumnError(error: any): boolean {
+  const message = String(error?.message || '').toLowerCase()
+  return message.includes('column') || message.includes('schema cache')
+}
+
+function hasReviewStateMutation(updates: Record<string, unknown>): boolean {
+  return REVIEW_STATE_COLUMNS.some(column => Object.prototype.hasOwnProperty.call(updates, column))
+}
+
+function createMissingReviewStateError(originalError: any) {
+  const error = new Error(
+    'Review state schema is missing. Apply the review state migrations before accepting review progress.'
+  ) as any
+  error.code = 'REVIEW_SCHEMA_MISSING'
+  error.cause = originalError
+  return error
+}
+
 async function safeInsertErrorRecord(supabase: any, record: any) {
   const { data, error } = await supabase
     .from('error_records')
@@ -2364,7 +2459,7 @@ async function safeInsertErrorRecord(supabase: any, record: any) {
   
   if (error && (error.message.includes('column') || error.message.includes('schema cache'))) {
     console.warn('[Supabase] Column error during insert, retrying without explanation/review_scenario/review_challenge/mastery fields...');
-    const { explanation, review_scenario, review_challenge, mastery_level, next_review_at, last_reviewed_at, ...cleanRecord } = record;
+    const { explanation, review_scenario, review_challenge, mastery_level, next_review_at, last_reviewed_at, review_checkpoint, review_goal_sync_pending, ...cleanRecord } = record;
     return await supabase
       .from('error_records')
       .insert(cleanRecord)
@@ -2382,7 +2477,7 @@ async function safeInsertErrorRecords(supabase: any, records: any[]) {
   if (error && (error.message.includes('column') || error.message.includes('schema cache'))) {
     console.warn('[Supabase] Column error during batch insert, retrying without explanation/review_scenario/review_challenge/mastery fields...');
     const cleanRecords = records.map(r => {
-      const { explanation, review_scenario, review_challenge, mastery_level, next_review_at, last_reviewed_at, ...clean } = r;
+      const { explanation, review_scenario, review_challenge, mastery_level, next_review_at, last_reviewed_at, review_checkpoint, review_goal_sync_pending, ...clean } = r;
       return clean;
     });
     return await supabase
@@ -2393,33 +2488,44 @@ async function safeInsertErrorRecords(supabase: any, records: any[]) {
   return { data, error };
 }
 
-async function safeUpdateErrorRecord(supabase: any, recordId: string, updates: any) {
+async function safeUpdateErrorRecord(supabase: any, recordId: string, userId: string, updates: any) {
   const { data, error } = await supabase
     .from('error_records')
     .update(updates)
     .eq('id', recordId)
+    .eq('user_id', userId)
     .select();
   
-  if (error && (error.message.includes('column') || error.message.includes('schema cache'))) {
+  if (error && isSchemaColumnError(error)) {
+    // Mastery writes are the source of truth for spaced repetition. Do not
+    // silently strip them and report a successful review when the schema is
+    // behind the deployed code.
+    if (hasReviewStateMutation(updates)) {
+      console.error('[Supabase] Review state columns are missing; refusing to downgrade the update.', error)
+      return { data: null, error: createMissingReviewStateError(error) }
+    }
+
     console.warn('[Supabase] Column error during update, retrying without explanation/review_scenario/review_challenge/mastery fields...');
-    const { explanation, review_scenario, review_challenge, mastery_level, next_review_at, last_reviewed_at, ...cleanUpdates } = updates;
+    const { explanation, review_scenario, review_challenge, mastery_level, next_review_at, last_reviewed_at, review_checkpoint, review_goal_sync_pending, ...cleanUpdates } = updates;
     return await supabase
       .from('error_records')
       .update(cleanUpdates)
       .eq('id', recordId)
+      .eq('user_id', userId)
       .select();
   }
   return { data, error };
 }
 
-async function selectErrorRecordById(supabase: any, recordId: string) {
-  const fullColumns = 'id, original_text, corrected_text, error_type, error_pattern, severity, created_at, review_scenario, review_challenge, mastery_level, next_review_at, last_reviewed_at, used_challenges'
-  const fallbackColumns = 'id, original_text, corrected_text, error_type, error_pattern, severity, created_at'
+async function selectErrorRecordById(supabase: any, recordId: string, userId: string) {
+  const fullColumns = 'id, user_id, session_id, original_text, corrected_text, error_type, error_pattern, severity, created_at, review_scenario, review_challenge, review_checkpoint, review_goal_sync_pending, mastery_level, next_review_at, last_reviewed_at, used_challenges'
+  const fallbackColumns = 'id, user_id, session_id, original_text, corrected_text, error_type, error_pattern, severity, created_at'
 
   const full = await supabase
     .from('error_records')
     .select(fullColumns)
     .eq('id', recordId)
+    .eq('user_id', userId)
     .maybeSingle()
 
   if (full.error && (full.error.message.includes('column') || full.error.message.includes('schema cache'))) {
@@ -2428,14 +2534,65 @@ async function selectErrorRecordById(supabase: any, recordId: string) {
       .from('error_records')
       .select(fallbackColumns)
       .eq('id', recordId)
+      .eq('user_id', userId)
       .maybeSingle()
   }
 
   return full
 }
 
+async function resolveReviewSourceNodeId(supabase: any, errorRecord: any, userId: string): Promise<string | null> {
+  if (!errorRecord?.session_id) return null
+
+  const { data, error } = await supabase
+    .from('learning_sessions')
+    .select('current_knowledge_node_id')
+    .eq('id', errorRecord.session_id)
+    .eq('user_id', userId)
+    .maybeSingle()
+
+  if (error) {
+    console.warn('[Review → Goal] failed to resolve source session node:', error)
+    return null
+  }
+
+  return data?.current_knowledge_node_id || null
+}
+
+async function markReviewGoalSyncPending(supabase: any, recordId: string, userId: string) {
+  const { error } = await safeUpdateErrorRecord(supabase, recordId, userId, {
+    review_goal_sync_pending: true,
+  })
+  if (error) {
+    console.error('[Review → Goal] failed to persist pending sync flag:', error)
+  }
+}
+
+async function syncPendingReviewGoal(supabase: any, errorRecord: any, userId: string) {
+  const reviewNodeId = await resolveReviewSourceNodeId(supabase, errorRecord, userId)
+  if (!reviewNodeId) {
+    console.warn('[Review → Goal] pending sync still has no source knowledge node')
+    return
+  }
+
+  try {
+    const progress = await recordCompletedReview(supabase, {
+      userId,
+      nodeId: reviewNodeId,
+    })
+    const { error } = await safeUpdateErrorRecord(supabase, errorRecord.id, userId, {
+      review_goal_sync_pending: false,
+    })
+    if (error) throw error
+    errorRecord.review_goal_sync_pending = false
+    console.log('[Review → Goal] pending review sync completed:', progress)
+  } catch (error) {
+    console.error('[Review → Goal] pending sync failed; keeping retry flag:', error)
+  }
+}
+
 async function selectActiveErrorRecords(supabase: any, userId: string) {
-  const fullColumns = 'id, original_text, corrected_text, error_type, error_pattern, severity, created_at, review_scenario, review_challenge, mastery_level, next_review_at, last_reviewed_at, used_challenges'
+  const fullColumns = 'id, original_text, corrected_text, error_type, error_pattern, severity, created_at, review_scenario, review_challenge, review_checkpoint, review_goal_sync_pending, mastery_level, next_review_at, last_reviewed_at, used_challenges'
   const fallbackColumns = 'id, original_text, corrected_text, error_type, error_pattern, severity, created_at'
 
   const full = await supabase
@@ -2636,11 +2793,13 @@ You must output exactly a JSON object in this format (or {"errors": []} if no er
             explanation: `"${cleanText}" 有个${type}类错误。正确说法是"${e.correctedText || '...'}"。试着多用几次，你会自然掌握。`,
             review_scenario: scenarioText,
             review_challenge: parseLegacyReviewScenario(scenarioText),
+            review_checkpoint: 'correction',
+            review_goal_sync_pending: false,
             created_at: new Date().toISOString(),
           }
         })
 
-        const { error } = await supabase.from('error_records').insert(errorInserts)
+        const { error } = await safeInsertErrorRecords(supabase, errorInserts)
         if (error) {
           console.error('[Async Background Critic] DB insert failed:', error)
         } else {

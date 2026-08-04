@@ -5,7 +5,8 @@ import { supabase } from '@/lib/db/supabase-client';
 import { englishKnowledgeGraph } from '@/core/knowledge-graph/english-graph';
 import { useSessionStore } from '@/store/session-store';
 import { getUserId } from '@/lib/user-id';
-import { LOCAL_TRANSLATION_CHALLENGES, findBestMatchingChallenge } from '@/lib/review/challenges';
+import { LOCAL_TRANSLATION_CHALLENGES, findBestMatchingChallenge, getReviewChallenge, type ReviewChallenge } from '@/lib/review/challenges';
+import { getReviewCheckpoint, isReviewDue, reviewCheckpointLabel, reviewCheckpointToStage } from '@/lib/review/state';
 
 const tokens = {
   surfaceCard: "#0D0D0D",
@@ -19,22 +20,6 @@ const tokens = {
   coralSoft: "#FF336622",
   divider: "#1A1A1A",
 };
-
-type ReviewChallenge = {
-  prompt_cn: string;
-  reference_answers: string[];
-  source?: 'dynamic' | 'local' | 'legacy';
-};
-
-function getReviewChallenge(value: unknown): ReviewChallenge | null {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
-  const candidate = value as Partial<ReviewChallenge>;
-  if (typeof candidate.prompt_cn !== 'string' || !Array.isArray(candidate.reference_answers)) return null;
-  const answers = candidate.reference_answers.filter((answer): answer is string => typeof answer === 'string' && answer.trim().length > 0);
-  return candidate.prompt_cn.trim() && answers.length > 0
-    ? { prompt_cn: candidate.prompt_cn.trim(), reference_answers: answers, source: candidate.source }
-    : null;
-}
 
 function getSummaryHint(type: string): string {
   const genericSummary: Record<string, string> = {
@@ -196,7 +181,7 @@ function renderAiTaskWithColors(text: string): React.ReactNode {
   if (!text) return null;
   
   // Clean duplicated nested headers in AI text
-  let cleanedText = text.replace(/📌\s*【新场景挑战】\s*[:：]?/g, '');
+  const cleanedText = text.replace(/📌\s*【新场景挑战】\s*[:：]?/g, '');
   
   const regex = /(【新场景挑战】|Now here's a new scenario[^\n:]*|Now let's try a new scenario[^\n:]*|Now try this:|New scenario challenge:|New scenario:)/i;
   
@@ -312,14 +297,8 @@ function buildFocusGroups(records: any[]) {
   return Object.values(grouped).sort((a, b) => b.count - a.count);
 }
 
-const stageInfo = [
-  { label: "已记录", color: tokens.textSecondary },
-  { label: "内化中", color: tokens.teal },
-  { label: "融会贯通", color: tokens.gold },
-];
-
 function ReviewModal({ record, userId, onClose, onComplete }: { record: any, userId: string, onClose: () => void, onComplete: () => void }) {
-  const [stage, setStage] = useState(record.stage >= 1 ? 1 : 0);
+  const [stage, setStage] = useState<0 | 1 | 2>(() => reviewCheckpointToStage(getReviewCheckpoint(record)));
   const [inputValue, setInputValue] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const isSubmittingRef = useRef(false);
@@ -332,7 +311,10 @@ function ReviewModal({ record, userId, onClose, onComplete }: { record: any, use
   const [attemptCount, setAttemptCount] = useState(0);
   const [showAnswer, setShowAnswer] = useState(false);
   const [currentScenario, setCurrentScenario] = useState<string | null>(record.reviewScenario);
-  const [currentReviewChallenge, setCurrentReviewChallenge] = useState<ReviewChallenge | null>(getReviewChallenge(record.reviewChallenge));
+  const [currentReviewChallenge, setCurrentReviewChallenge] = useState<ReviewChallenge | null>(
+    getReviewChallenge({ review_challenge: record.reviewChallenge, review_scenario: record.reviewScenario })
+  );
+  const handleSubmitWithTextRef = useRef<((textToSend: string, activeSessionId?: string) => Promise<void>) | null>(null);
 
   const getBestAvailableScenario = () => {
     if (currentReviewChallenge?.prompt_cn) {
@@ -384,7 +366,7 @@ function ReviewModal({ record, userId, onClose, onComplete }: { record: any, use
             const queuedText = pendingSubmitRef.current;
             pendingSubmitRef.current = null;
             setTimeout(() => {
-              handleSubmitWithText(queuedText, data.session.id);
+              void handleSubmitWithTextRef.current?.(queuedText, data.session.id);
             }, 50);
           }
         }
@@ -396,9 +378,9 @@ function ReviewModal({ record, userId, onClose, onComplete }: { record: any, use
     };
     initSession();
     return () => { mounted = false; };
-  }, [record.id]);
+  }, [record.id, userId]);
 
-  const handleSubmitWithText = async (textToSend: string, activeSessionId?: string) => {
+  const handleSubmitWithText = useCallback(async (textToSend: string, activeSessionId?: string) => {
     const sId = activeSessionId || sessionId;
     if (isSubmittingRef.current || !textToSend.trim() || !sId) return;
     isSubmittingRef.current = true;
@@ -438,14 +420,17 @@ function ReviewModal({ record, userId, onClose, onComplete }: { record: any, use
             setCurrentScenario(data.newReviewScenario);
           }
           if (data.newReviewChallenge) {
-            setCurrentReviewChallenge(getReviewChallenge(data.newReviewChallenge));
+            setCurrentReviewChallenge(getReviewChallenge({ review_challenge: data.newReviewChallenge }));
           }
           if (data.message?.content) {
             setAiTask(data.message.content);
           }
         } else if (data.resolvedStage === 2) {
           setStage(2);
-          onComplete();
+          setSuccessMessage(data.goalSyncPending
+            ? '✅ 本轮复习已完成，但目标进度暂未同步。'
+            : '✅ 本轮复习完成，已安排下一次复习。');
+          window.setTimeout(onComplete, data.goalSyncPending ? 1600 : 650);
         }
       } else {
         setIsError(true);
@@ -459,7 +444,14 @@ function ReviewModal({ record, userId, onClose, onComplete }: { record: any, use
       isSubmittingRef.current = false;
       setIsLoading(false);
     }
-  };
+  }, [currentReviewChallenge, record, sessionId, stage, userId]);
+
+  useEffect(() => {
+    handleSubmitWithTextRef.current = handleSubmitWithText;
+    return () => {
+      handleSubmitWithTextRef.current = null;
+    };
+  }, [handleSubmitWithText]);
 
   const handleSubmit = async () => {
     if (!inputValue.trim()) return;
@@ -856,10 +848,14 @@ function ReviewModal({ record, userId, onClose, onComplete }: { record: any, use
 }
 
 function ErrorCard({ record, onReview }: { record: any, onReview: () => void }) {
-  const info = stageInfo[record.stage];
+  const checkpoint = getReviewCheckpoint(record);
+  const info = {
+    label: reviewCheckpointLabel(checkpoint),
+    color: checkpoint === 'mastered' ? tokens.gold : checkpoint === 'transfer' ? tokens.teal : tokens.textSecondary,
+  };
   const [isExpanded, setIsExpanded] = useState(false);
-  const isConquered = record.stage === 2;
-  const isReviewAvailable = record.stage < 2 && record.isDue;
+  const isConquered = checkpoint === 'mastered';
+  const isReviewAvailable = !isConquered && record.isDue;
 
   return (
     <div
@@ -993,7 +989,7 @@ function ErrorCard({ record, onReview }: { record: any, onReview: () => void }) 
           }}>
             掌握度 L{record.masteryLevel || 0}/3
           </span>
-          {record.stage < 2 && !record.isDue && (
+          {!isConquered && !record.isDue && (
             <span style={{
               fontSize: 10,
               padding: "2px 6px",
@@ -1006,7 +1002,7 @@ function ErrorCard({ record, onReview }: { record: any, onReview: () => void }) 
             </span>
           )}
         </div>
-        {record.stage < 2 && (
+        {!isConquered && (
           <button
             onClick={isReviewAvailable ? onReview : undefined}
             disabled={!isReviewAvailable}
@@ -1024,7 +1020,7 @@ function ErrorCard({ record, onReview }: { record: any, onReview: () => void }) 
               opacity: isReviewAvailable ? 1 : 0.65,
             }}
           >
-            {isReviewAvailable ? (record.stage === 0 ? "开始温习" : "继续第二关") : "未到复习时间"} <ChevronRight size={13} />
+            {isReviewAvailable ? (checkpoint === 'transfer' ? "继续第二关" : "开始温习") : "未到复习时间"} <ChevronRight size={13} />
           </button>
         )}
       </div>
@@ -1067,10 +1063,11 @@ export function ReviewSection() {
       }
 
       const mapped = data.map(d => {
-        const stageNum = d.noted_by_user ? 2 : (d.error_pattern?.endsWith(':stage-1') ? 1 : 0);
+        const checkpoint = getReviewCheckpoint(d);
+        const stageNum = reviewCheckpointToStage(checkpoint);
         const now = new Date();
         const nextReviewDate = d.next_review_at ? new Date(d.next_review_at) : null;
-        const isDue = stageNum === 2 || !nextReviewDate || nextReviewDate.getTime() <= now.getTime();
+        const isDue = isReviewDue(d, now);
         const nextDiffMs = nextReviewDate ? nextReviewDate.getTime() - now.getTime() : 0;
         const nextReviewLabel = !nextReviewDate || isDue
           ? '现在可练'
@@ -1103,7 +1100,8 @@ export function ReviewSection() {
           cefrLevel: getFriendlySeverity(d.severity),
           explanation: d.explanation || null,
           reviewScenario: d.review_scenario || null,
-          reviewChallenge: getReviewChallenge(d.review_challenge),
+          reviewChallenge: getReviewChallenge({ review_challenge: d.review_challenge, review_scenario: d.review_scenario }),
+          reviewCheckpoint: checkpoint,
           masteryLevel: typeof d.mastery_level === 'number' ? d.mastery_level : 0,
           nextReviewAt: d.next_review_at || null,
           isDue,
@@ -1447,7 +1445,18 @@ export function ReviewSection() {
           )}
         </div>
 
-        {reviewing && <ReviewModal key={reviewing.id} record={reviewing} userId={getUserId() || ''} onClose={() => setReviewing(null)} onComplete={fetchRecords} />}
+        {reviewing && (
+          <ReviewModal
+            key={reviewing.id}
+            record={reviewing}
+            userId={getUserId() || ''}
+            onClose={() => setReviewing(null)}
+            onComplete={() => {
+              setReviewing(null);
+              void fetchRecords({ silent: true });
+            }}
+          />
+        )}
       </div>
     </div>
   );

@@ -8,3 +8,4 @@ ALTER TABLE public.discoveries
 
 COMMENT ON COLUMN public.discoveries.report_data IS
   'Versioned session settlement report: deterministic facts plus bounded narrative.';
+
