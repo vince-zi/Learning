@@ -41,6 +41,25 @@ function markHintUnderstood(errorType: string): Set<string> {
   localStorage.setItem(UNDERSTOOD_HINTS_KEY, JSON.stringify([...current]));
   return current;
 }
+type VoiceEngine = 'browser' | 'deepgram';
+
+const VOICE_ENGINE_KEY = 'learniny_voice_engine';
+
+function isNativeApp(): boolean {
+  if (typeof window === 'undefined') return false;
+  const capacitor = (window as unknown as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor;
+  return !!(capacitor?.isNativePlatform?.());
+}
+
+function getInitialVoiceEngine(): VoiceEngine {
+  if (typeof window === 'undefined') return 'browser';
+  try {
+    const saved = localStorage.getItem(VOICE_ENGINE_KEY);
+    if (saved === 'browser' || saved === 'deepgram') return saved;
+  } catch {}
+  // 原生 App（Capacitor）内没有可靠的浏览器自带语音兜底，默认走服务端 AI 语音
+  return isNativeApp() ? 'deepgram' : 'browser';
+}
 
 function DiffCard({ original, corrected, errorType }: { original: string, corrected: string, errorType?: string }) {
   const hint = errorType ? ERROR_HINT_MAP[errorType] : null;
@@ -344,6 +363,12 @@ export function PracticeSection() {
   const [isTranscribing, setIsTranscribing] = useState(false);
   const recognitionRef = useRef<any>(null);
 
+  // 语音引擎：browser = 浏览器自带语音（默认），deepgram = 服务端 AI 语音
+  const [voiceEngine, setVoiceEngine] = useState<VoiceEngine>(getInitialVoiceEngine);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const recordingChunksRef = useRef<Blob[]>([]);
+
   // 卸载组件时停止播放 & 页面加载时预热加载浏览器原生音色库 (修复 Chrome/Safari 获取声音列表为空的问题)
   useEffect(() => {
     if (typeof window !== 'undefined' && window.speechSynthesis) {
@@ -361,11 +386,102 @@ export function PracticeSection() {
       if (typeof window !== 'undefined' && window.speechSynthesis) {
         window.speechSynthesis.cancel();
       }
+      mediaStreamRef.current?.getTracks().forEach(track => track.stop());
+      try {
+        mediaRecorderRef.current?.stop();
+      } catch {}
     };
   }, []);
 
+  const stopPlayback = () => {
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current.currentTime = 0;
+    }
+    if (typeof window !== 'undefined' && window.speechSynthesis) {
+      window.speechSynthesis.cancel();
+    }
+    setPlayingId(null);
+    setPlayingLoadingId(null);
+  };
+
+  // 清理文本：只朗读英文内容，过滤系统生成的标记和中文提示（如括号翻译）
+  const cleanPlaybackText = (text: string) => {
+    return text
+      .replace(/\[CORRECTED:[\s\S]*?\]/g, '')
+      .replace(/\[HINT:[\s\S]*?\]/g, '')
+      .replace(/\[SCENARIO:[\s\S]*?\]/g, '')
+      .replace(/\[MEMORY:[\s\S]*?\]/g, '')
+      .replace(/[\u4e00-\u9fa5（）()]/g, '') // 移除非英文括号和中文
+      .trim();
+  };
+
+  // 服务端 AI 语音朗读（Deepgram TTS，经 /api/voice/speak 代理）
+  const handleDeepgramPlay = (id: string, text: string) => {
+    if (playingId === id) {
+      stopPlayback();
+      return;
+    }
+    stopPlayback();
+    setPlayingLoadingId(id);
+
+    fetch('/api/voice/speak', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text }),
+    })
+      .then(async (res) => {
+        if (!res.ok) {
+          let detail = '语音服务暂不可用，请稍后重试';
+          try {
+            const data = await res.json();
+            if (data && typeof data.error === 'string' && data.error) detail = data.error;
+          } catch {}
+          throw new Error(detail);
+        }
+        const blob = await res.blob();
+        if (!blob || blob.size === 0) throw new Error('语音服务返回了空音频');
+        const url = URL.createObjectURL(blob);
+        const audio = audioRef.current;
+        if (!audio) {
+          URL.revokeObjectURL(url);
+          return;
+        }
+        audio.onended = () => {
+          URL.revokeObjectURL(url);
+          setPlayingId(null);
+        };
+        audio.onerror = () => {
+          URL.revokeObjectURL(url);
+          setPlayingLoadingId(null);
+          setPlayingId(null);
+          setAsrError('朗读失败：语音服务返回错误');
+        };
+        audio.src = url;
+        await audio.play();
+        setPlayingLoadingId(null);
+        setPlayingId(id);
+      })
+      .catch((err) => {
+        console.error('[Deepgram TTS Error]', err);
+        setPlayingLoadingId(null);
+        setPlayingId(null);
+        setAsrError(err instanceof Error && err.message ? `朗读失败：${err.message}` : '朗读失败，请稍后重试');
+      });
+  };
+
   const handlePlayAudio = (id: string, text: string) => {
-    if (typeof window === 'undefined' || !window.speechSynthesis) {
+    if (typeof window === 'undefined') return;
+
+    const cleanedText = cleanPlaybackText(text);
+    if (!cleanedText) return;
+
+    if (voiceEngine === 'deepgram') {
+      handleDeepgramPlay(id, cleanedText);
+      return;
+    }
+
+    if (!window.speechSynthesis) {
       console.warn('SpeechSynthesis is not supported in this browser.');
       return;
     }
@@ -383,29 +499,15 @@ export function PracticeSection() {
 
     setPlayingLoadingId(id);
 
-    // 清理文本：只朗读英文内容，过滤系统生成的标记和中文提示（如括号翻译）
-    const cleanedText = text
-      .replace(/\[CORRECTED:[\s\S]*?\]/g, '')
-      .replace(/\[HINT:[\s\S]*?\]/g, '')
-      .replace(/\[SCENARIO:[\s\S]*?\]/g, '')
-      .replace(/\[MEMORY:[\s\S]*?\]/g, '')
-      .replace(/[\u4e00-\u9fa5（）()]/g, '') // 移除非英文括号和中文
-      .trim();
-
-    if (!cleanedText) {
-      setPlayingLoadingId(null);
-      return;
-    }
-
     const utterance = new SpeechSynthesisUtterance(cleanedText);
     utterance.lang = 'en-US'; // 设为美式英语
 
     // 尝试寻找高质量的英文发音人
     const voices = window.speechSynthesis.getVoices();
     const englishVoice = voices.find(v => v.lang.startsWith('en') && (
-      v.name.includes('Google') || 
-      v.name.includes('Natural') || 
-      v.name.includes('Microsoft') || 
+      v.name.includes('Google') ||
+      v.name.includes('Natural') ||
+      v.name.includes('Microsoft') ||
       v.name.includes('Samantha')
     ));
     if (englishVoice) {
@@ -429,7 +531,6 @@ export function PracticeSection() {
 
     window.speechSynthesis.speak(utterance);
   };
-
   // 初始化浏览器原生语音识别引擎 (支持 Chrome/Safari/Edge 等主流移动和 PC 浏览器)
   useEffect(() => {
     if (typeof window !== 'undefined') {
@@ -488,7 +589,118 @@ export function PracticeSection() {
     }
   }, []);
 
+  const stopDeepgramRecording = () => {
+    try {
+      mediaRecorderRef.current?.stop();
+    } catch {}
+    mediaStreamRef.current?.getTracks().forEach(track => track.stop());
+    mediaStreamRef.current = null;
+    mediaRecorderRef.current = null;
+  };
+
+  // 服务端 AI 语音输入（Deepgram ASR，经 /api/voice/transcribe 代理）
+  const handleDeepgramMic = async () => {
+    if (isRecording) {
+      stopDeepgramRecording();
+      setIsRecording(false);
+      return;
+    }
+
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      setAsrError('当前浏览器不支持录音，建议使用 Chrome、Safari 或 Edge 浏览器。');
+      return;
+    }
+
+    setAsrError(null);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaStreamRef.current = stream;
+      recordingChunksRef.current = [];
+      const recorder = new MediaRecorder(stream);
+      recorder.ondataavailable = (event) => {
+        if (event.data && event.data.size > 0) {
+          recordingChunksRef.current.push(event.data);
+        }
+      };
+      recorder.onstop = async () => {
+        const blob = new Blob(recordingChunksRef.current, {
+          type: recorder.mimeType || 'audio/webm',
+        });
+        stopDeepgramRecording();
+        if (blob.size === 0) {
+          setAsrError('未录制到声音，请再试一次');
+          return;
+        }
+        setIsTranscribing(true);
+        try {
+          const form = new FormData();
+          form.append('file', blob, 'speech.webm');
+          const res = await fetch('/api/voice/transcribe', { method: 'POST', body: form });
+          if (!res.ok) {
+            let detail = '语音识别服务暂不可用，请稍后重试';
+            try {
+              const data = await res.json();
+              if (data && typeof data.error === 'string' && data.error) detail = data.error;
+            } catch {}
+            throw new Error(detail);
+          }
+          const data = await res.json();
+          const transcript = data && typeof data.text === 'string' ? data.text.trim() : '';
+          if (transcript) {
+            setInput(prev => {
+              const base = prev.trim();
+              return base ? `${base} ${transcript}` : transcript;
+            });
+            setTimeout(() => {
+              const el = document.getElementById('chat-textarea') as HTMLTextAreaElement;
+              if (el) {
+                el.focus();
+                el.style.height = 'auto';
+                el.style.height = `${el.scrollHeight}px`;
+              }
+            }, 50);
+          } else {
+            setAsrError('未识别到说话内容，请再试一次');
+          }
+        } catch (err) {
+          console.error('[Deepgram ASR Error]', err);
+          setAsrError(err instanceof Error && err.message ? `语音识别失败：${err.message}` : '语音识别失败，请稍后重试');
+        } finally {
+          setIsTranscribing(false);
+        }
+      };
+      recorder.start();
+      mediaRecorderRef.current = recorder;
+      setIsRecording(true);
+    } catch (err) {
+      console.error('[Mic Access Error]', err);
+      stopDeepgramRecording();
+      setIsRecording(false);
+      setAsrError('无法访问麦克风，请在浏览器地址栏左侧允许使用麦克风。');
+    }
+  };
+
+  // 切换朗读/语音输入引擎（browser = 浏览器自带，deepgram = 服务端 AI 语音）
+  const handleVoiceEngineChange = (engine: VoiceEngine) => {
+    if (engine === voiceEngine) return;
+    stopPlayback();
+    if (isRecording) {
+      stopDeepgramRecording();
+      setIsRecording(false);
+    }
+    setVoiceEngine(engine);
+    try {
+      localStorage.setItem(VOICE_ENGINE_KEY, engine);
+    } catch {}
+    setAsrError(null);
+  };
+
   const handleMicClick = () => {
+    if (voiceEngine === 'deepgram') {
+      handleDeepgramMic();
+      return;
+    }
+
     if (!recognitionRef.current) {
       setAsrError('您的浏览器不支持原生语音识别，建议使用 Chrome、Safari 或 Edge 浏览器。');
       return;
@@ -512,7 +724,6 @@ export function PracticeSection() {
       }
     }
   };
-
   const [expandedDiffId, setExpandedDiffId] = useState<string | null>(null);
   const lastUserMsgIdRef = useRef<string | null>(null);
   const [msgExtras, setMsgExtras] = useState<Record<string, { _errorType?: string; _correctedText?: string; _hintText?: string }>>({});
@@ -932,14 +1143,16 @@ export function PracticeSection() {
               >
                 {isInitializing ? '启动中...' : '开启新对话'}
               </button>
-              <button
-                type="button"
-                onClick={() => setVoiceAgentOpen(true)}
+              {!isNativeApp() && (
+                <button
+                  type="button"
+                  onClick={() => setVoiceAgentOpen(true)}
                 className="flex w-full items-center justify-center gap-2 rounded-xl border border-brand-accent/25 bg-brand-accent/5 px-6 py-3 text-xs font-medium tracking-wide text-brand-accent transition-all hover:bg-brand-accent/10"
               >
                 <Mic className="h-3.5 w-3.5" />
                 AI 实时语音
-              </button>
+                </button>
+              )}
             </div>
           </motion.div>
         ) : (
@@ -984,18 +1197,20 @@ export function PracticeSection() {
               </div>
 
               <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    recognitionRef.current?.stop();
+                {!isNativeApp() && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      recognitionRef.current?.stop();
                     window.speechSynthesis?.cancel();
                     setVoiceAgentOpen(true);
                   }}
                   className="flex items-center gap-1.5 rounded-full border border-brand-accent/25 bg-brand-accent/5 px-3 py-1.5 text-[10px] font-medium tracking-wider text-brand-accent transition-all duration-300 hover:bg-brand-accent/10"
                 >
                   <Mic className="h-3.5 w-3.5" />
-                  <span className="hidden sm:inline">AI 实时语音</span>
-                </button>
+                    <span className="hidden sm:inline">AI 实时语音</span>
+                  </button>
+                )}
                 <button
                   onClick={() => setShowEndConfirm(true)}
                   disabled={isEndingSession}
@@ -1099,7 +1314,24 @@ export function PracticeSection() {
                         </motion.span>
                       )}
                     </AnimatePresence>
-                  </div>
+                    <button
+                      type="button"
+                      onClick={() => handleVoiceEngineChange(voiceEngine === 'browser' ? 'deepgram' : 'browser')}
+                      title={voiceEngine === 'browser' ? '当前使用浏览器自带语音；点击切换为 AI 语音（服务端朗读与识别）' : '当前使用 AI 语音（服务端朗读与识别）；点击切换为浏览器自带语音'}
+                      className="shrink-0 flex items-center gap-1.5 rounded-full border border-white/10 bg-white/5 px-2.5 py-1 text-[10px] font-medium tracking-wider text-text-secondary hover:text-text-primary hover:border-brand-accent/30 transition-all cursor-pointer"
+                    >
+                      {voiceEngine === 'browser' ? (
+                        <>
+                          <Volume2 className="w-3.5 h-3.5 text-brand-accent" />
+                          浏览器语音
+                        </>
+                      ) : (
+                        <>
+                          <Sparkles className="w-3.5 h-3.5 text-brand-accent" />
+                          AI 语音
+                        </>
+                      )}
+                    </button>                  </div>
                 </div>
 
                 <div className="relative flex items-center bg-surface-card border border-white/[0.06] rounded-[28px] p-1.5 shadow-[0_8px_30px_rgba(0,0,0,0.3)] focus-within:border-brand-accent/30 transition-colors">
@@ -1155,7 +1387,10 @@ export function PracticeSection() {
 
       </div>
 
-      <VoiceAgentPanel open={voiceAgentOpen} onClose={() => setVoiceAgentOpen(false)} />
+      <audio ref={audioRef} className="hidden" preload="auto" />
+      {!isNativeApp() && (
+        <VoiceAgentPanel open={voiceAgentOpen} onClose={() => setVoiceAgentOpen(false)} />
+      )}
 
       {/* End Session Confirmation Modal */}
       <AnimatePresence>
