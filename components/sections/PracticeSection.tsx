@@ -1,12 +1,18 @@
 'use client';
 
 import React, { useState, useEffect, useRef } from 'react';
+import dynamic from 'next/dynamic';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Send, Lightbulb, Languages, Sparkles, MessageSquare, CheckCircle2, Info, Mic, MicOff, Volume2, VolumeX, Loader2 } from 'lucide-react';
 import { useSessionStore } from '@/store/session-store';
 import { getUserId, setUserId } from '@/lib/user-id';
 import { CelebrationBubble } from '@/components/chat/CelebrationBubble';
 import type { CelebrationData } from '@/components/chat/CelebrationBubble';
+
+const VoiceAgentPanel = dynamic(
+  () => import('@/components/voice/VoiceAgentPanel').then(module => module.VoiceAgentPanel),
+  { ssr: false },
+);
 
 const ERROR_HINT_MAP: Record<string, { short: string; tip: string }> = {
   'grammar-tense':       { short: '时态', tip: '什么时候发生的事，动词就要穿什么衣服。昨天的事 → 过去式(went/did)；正在发生 → 进行时(going)；平时常做的事 → 现在式(go)。' },
@@ -323,6 +329,7 @@ export function PracticeSection() {
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [lastSessionId, setLastSessionId] = useState<string | null>(null);
   const [isInitializing, setIsInitializing] = useState(false);
+  const [voiceAgentOpen, setVoiceAgentOpen] = useState(false);
 
   const [input, setInput] = useState('');
 
@@ -925,6 +932,14 @@ export function PracticeSection() {
               >
                 {isInitializing ? '启动中...' : '开启新对话'}
               </button>
+              <button
+                type="button"
+                onClick={() => setVoiceAgentOpen(true)}
+                className="flex w-full items-center justify-center gap-2 rounded-xl border border-brand-accent/25 bg-brand-accent/5 px-6 py-3 text-xs font-medium tracking-wide text-brand-accent transition-all hover:bg-brand-accent/10"
+              >
+                <Mic className="h-3.5 w-3.5" />
+                AI 实时语音
+              </button>
             </div>
           </motion.div>
         ) : (
@@ -968,13 +983,27 @@ export function PracticeSection() {
                 </button>
               </div>
 
-              <button
-                onClick={() => setShowEndConfirm(true)}
-                disabled={isEndingSession}
-                className="px-3.5 py-1.5 bg-transparent hover:bg-brand-error/10 border border-brand-error/20 hover:border-brand-error/40 rounded-full text-[10px] font-medium text-brand-error/70 hover:text-brand-error tracking-wider transition-all duration-300 disabled:opacity-55 cursor-pointer"
-              >
-                {isEndingSession ? '结算中...' : '结束对话'}
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    recognitionRef.current?.stop();
+                    window.speechSynthesis?.cancel();
+                    setVoiceAgentOpen(true);
+                  }}
+                  className="flex items-center gap-1.5 rounded-full border border-brand-accent/25 bg-brand-accent/5 px-3 py-1.5 text-[10px] font-medium tracking-wider text-brand-accent transition-all duration-300 hover:bg-brand-accent/10"
+                >
+                  <Mic className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">AI 实时语音</span>
+                </button>
+                <button
+                  onClick={() => setShowEndConfirm(true)}
+                  disabled={isEndingSession}
+                  className="px-3.5 py-1.5 bg-transparent hover:bg-brand-error/10 border border-brand-error/20 hover:border-brand-error/40 rounded-full text-[10px] font-medium text-brand-error/70 hover:text-brand-error tracking-wider transition-all duration-300 disabled:opacity-55 cursor-pointer"
+                >
+                  {isEndingSession ? '结算中...' : '结束对话'}
+                </button>
+              </div>
             </div>
 
             {/* Chat Area */}
@@ -1125,6 +1154,8 @@ export function PracticeSection() {
         )}
 
       </div>
+
+      <VoiceAgentPanel open={voiceAgentOpen} onClose={() => setVoiceAgentOpen(false)} />
 
       {/* End Session Confirmation Modal */}
       <AnimatePresence>

@@ -9,6 +9,7 @@ import { v4 as uuidv4 } from 'uuid'
 import { getCachedProvider } from '@/interface/ai/provider-factory'
 import { getRequestUserId, requireSessionOwner } from '@/lib/server/session-auth'
 import { VALID_KNOWLEDGE_NODE_IDS } from '@/lib/learning/english-star-map'
+import { buildAssessmentProfile } from '@/lib/learning/assessment-profile'
 import {
   buildSessionReportFacts,
   createSessionReport,
@@ -38,21 +39,6 @@ const WEAKNESSES_MAP: Record<string, string> = {
 function isSchemaColumnError(error: any): boolean {
   const message = String(error?.message || '').toLowerCase()
   return message.includes('column') || message.includes('schema cache')
-}
-
-function calculateCefrLevel(conqueredCount: number): 'A1' | 'A2' | 'B1' | 'B2' | 'C1' | 'C2' {
-  if (conqueredCount < 2) return 'A1'
-  if (conqueredCount < 5) return 'A2'
-  if (conqueredCount < 10) return 'B1'
-  if (conqueredCount < 16) return 'B2'
-  if (conqueredCount < 24) return 'C1'
-  return 'C2'
-}
-
-function estimateVocabularySize(cefr: string, conqueredCount: number): number {
-  const baseMap: Record<string, number> = { A1: 500, A2: 1200, B1: 2500, B2: 4500, C1: 7000, C2: 9500 }
-  const multiplierMap: Record<string, number> = { A1: 80, A2: 120, B1: 180, B2: 250, C1: 300, C2: 400 }
-  return (baseMap[cefr] || 500) + conqueredCount * (multiplierMap[cefr] || 80)
 }
 
 function getFallbackDiscovery(knowledgeNodeId: string) {
@@ -281,41 +267,68 @@ export async function POST(request: Request) {
 
     let profilePromise: PromiseLike<unknown> = Promise.resolve()
     if (isEnglish && effectiveUserId !== 'anonymous' && !allErrorsRes.error) {
+      const profileResponses = messages
+        .filter((message: any) => message.role === 'user' && message.content !== '[INIT_FREE_CONVERSATION]')
+        .map((message: any) => String(message.content || ''))
+      const evidenceProfile = buildAssessmentProfile(profileResponses, currentProfile)
+      const currentLearningState = currentProfile?.learning_state && typeof currentProfile.learning_state === 'object'
+        ? currentProfile.learning_state
+        : {}
       const unsolvedErrors = allErrors.filter((error: any) => !error.noted_by_user)
       const solvedErrors = allErrors.filter((error: any) => error.noted_by_user)
-      const cefrLevel = calculateCefrLevel(solvedErrors.length)
-      const vocabularySize = estimateVocabularySize(cefrLevel, solvedErrors.length)
-
       const strengthsSet = new Set<string>()
       solvedErrors.forEach((error: any) => {
         if (STRENGTHS_MAP[error.error_type]) strengthsSet.add(STRENGTHS_MAP[error.error_type])
       })
       const strengths = Array.from(strengthsSet).slice(0, 2)
-      if (strengths.length < 2) strengths.push('能够积极参与对话，并愿意持续尝试表达')
-      if (strengths.length < 2) strengths.push('正在积累自己的句型与词汇使用证据')
 
       const weaknessesSet = new Set<string>()
       unsolvedErrors.forEach((error: any) => {
         if (WEAKNESSES_MAP[error.error_type]) weaknessesSet.add(WEAKNESSES_MAP[error.error_type])
       })
       const weaknesses = Array.from(weaknessesSet).slice(0, 2)
-      if (weaknesses.length < 2) weaknesses.push('需要在不同场景中再次使用刚修正的表达')
-      if (weaknesses.length < 2) weaknesses.push('继续增加完整句子的输出，便于形成可核验记录')
 
-      profilePromise = supabase
-        .from('english_learner_profiles')
-        .upsert({
+      const baseProfileUpdate = {
           user_id: effectiveUserId,
-          cefr_level: cefrLevel,
-          known_vocabulary_size: vocabularySize,
-          strengths,
-          weaknesses,
+          cefr_level: evidenceProfile.cefrLevel,
+          known_vocabulary_size: evidenceProfile.knownVocabularySize,
+          strengths: strengths.length > 0 ? strengths : (currentProfile?.strengths || []),
+          weaknesses: weaknesses.length > 0 ? weaknesses : (currentProfile?.weaknesses || []),
+          error_patterns: evidenceProfile.errorPatterns,
+          sentences_produced: (currentProfile?.sentences_produced || 0) + evidenceProfile.newSentencesProduced,
           sessions_completed: (currentProfile?.sessions_completed || 0) + 1,
           updated_at: new Date().toISOString(),
-        }, { onConflict: 'user_id' })
-        .then(({ error }: any) => {
-          if (error) console.error('Failed to upsert english learner profile:', error.message)
-        })
+      }
+
+      profilePromise = (async () => {
+        const enrichedProfileUpdate = {
+          ...baseProfileUpdate,
+          profile_schema_version: 3,
+          learning_state: {
+            ...currentLearningState,
+            evidenceSampleCount: evidenceProfile.sampleCount,
+            evidenceTotalWords: evidenceProfile.totalWordsObserved,
+            evidenceConfidence: evidenceProfile.levelConfidence,
+            vocabularyMetric: evidenceProfile.vocabularyMetric,
+            observedVocabularySize: evidenceProfile.knownVocabularySize,
+            recentFluency: evidenceProfile.averageScores.fluency,
+            recentAccuracy: evidenceProfile.averageScores.accuracy,
+            recentComplexity: evidenceProfile.averageScores.complexity,
+          },
+        }
+        let result = await supabase
+          .from('english_learner_profiles')
+          .upsert(enrichedProfileUpdate, { onConflict: 'user_id' })
+
+        if (result.error && isSchemaColumnError(result.error)) {
+          console.warn('[Discoveries POST] evidence profile columns are not deployed; saving legacy fields only.')
+          result = await supabase
+            .from('english_learner_profiles')
+            .upsert(baseProfileUpdate, { onConflict: 'user_id' })
+        }
+
+        if (result.error) console.error('Failed to upsert english learner profile:', result.error.message)
+      })()
     }
 
     const discoveryId = uuidv4()
