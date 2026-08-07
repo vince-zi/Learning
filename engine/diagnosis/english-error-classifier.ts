@@ -384,12 +384,12 @@ function calculateFluencyScore(response: string, history: Message[]): number {
  * 计算准确度分数
  */
 function calculateAccuracyScore(response: string, errors: EnglishError[]): number {
-  const wordCount = response.trim().split(/\s+/).length
+  const wordCount = (response.match(/[a-z]+(?:'[a-z]+)?/gi) || []).length
   const errorCount = errors.length
 
   // 基于错误密度
   const errorDensity = wordCount > 0 ? errorCount / wordCount : 1
-  const baseScore = Math.max(0, 1 - errorDensity * 10) // 10词1错=0.9分
+  const baseScore = Math.max(0, 1 - errorDensity) // 10词1错=0.9分
 
   return Math.round(baseScore * 100) / 100
 }
@@ -416,14 +416,18 @@ function calculateComplexityScore(response: string): number {
   score += Math.min(0.4, clauseScore * 0.1)
 
   // 词汇多样性
-  const words = response.toLowerCase().split(/\s+/).filter(w => w.length > 3)
+  const words = (response.toLowerCase().match(/[a-z]+(?:'[a-z]+)?/g) || []).filter(w => w.length > 3)
   const uniqueWords = new Set(words)
   const typeTokenRatio = words.length > 0 ? uniqueWords.size / words.length : 0
-  score += typeTokenRatio > 0.7 ? 0.3 : typeTokenRatio > 0.5 ? 0.2 : 0.1
+  if (words.length >= 4) {
+    score += typeTokenRatio > 0.7 ? 0.3 : typeTokenRatio > 0.5 ? 0.2 : 0.1
+  }
 
   // 修饰语使用（副词、形容词）
   const modifierCount = (response.match(/\b(\w+ly|\w+ful|\w+ous|\w+ive|\w+able|very|quite|rather|extremely|somewhat|slightly|completely|absolutely|definitely|probably|possibly)\b/gi) || []).length
-  score += modifierCount > 3 ? 0.3 : modifierCount > 1 ? 0.2 : 0.1
+  if (modifierCount > 3) score += 0.3
+  else if (modifierCount > 1) score += 0.2
+  else if (modifierCount > 0) score += 0.1
 
   return Math.min(1, score)
 }

@@ -95,9 +95,9 @@ export async function POST(request: Request) {
       .insert({
         user_id: newUserId,
         cefr_level: 'A1',
-        known_vocabulary_size: 500,
-        strengths: ['具备基础英语交流和句型表达能力'],
-        weaknesses: ['时态转换不够熟练，容易遗漏过去式'],
+        known_vocabulary_size: 0,
+        strengths: [],
+        weaknesses: [],
       })
 
     if (profileErr) {

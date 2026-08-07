@@ -107,9 +107,9 @@ export function ProfileSection() {
           .maybeSingle();
 
         // 2. 获取 sessions 统计专注天数
-        const { data: sessionsData } = await supabase
+        const { data: sessionsData, count: sessionCountExact } = await supabase
           .from('learning_sessions')
-          .select('created_at')
+          .select('created_at', { count: 'exact' })
           .eq('user_id', userId)
           .order('created_at', { ascending: false })
           .limit(100);
@@ -124,6 +124,11 @@ export function ProfileSection() {
           .gte('created_at', oneWeekAgo.toISOString())
           .order('created_at', { ascending: false })
           .limit(30);
+
+        const { count: totalErrorCount } = await supabase
+          .from('error_records')
+          .select('id', { count: 'exact', head: true })
+          .eq('user_id', userId);
 
         let pointsList: string[] = [];
         let allErrors: Array<{ error_type: string; created_at?: string | null }> = [];
@@ -194,21 +199,44 @@ export function ProfileSection() {
         }
 
         if (mounted) {
-          const sessionCount = sessionsData?.length || 0;
-          const errorCount = (weekErrors?.length || 0) + allErrors.length + activeErrors.length + solvedErrors.length;
-          const hasEnoughSamples =
-            sessionCount > 0 ||
-            errorCount > 0 ||
-            (profileData?.sessions_completed || 0) > 0 ||
-            (profileData?.sentences_produced || 0) > 0;
+          const sessionCount = sessionCountExact ?? sessionsData?.length ?? 0;
+          const errorCount = totalErrorCount ?? 0;
+          const learningState = profileData?.learning_state && typeof profileData.learning_state === 'object'
+            ? profileData.learning_state as Record<string, unknown>
+            : {};
+          const evidenceSampleCount = typeof learningState.evidenceSampleCount === 'number'
+            ? learningState.evidenceSampleCount
+            : 0;
+          const evidenceConfidence = learningState.evidenceConfidence === 'medium'
+            || learningState.evidenceConfidence === 'low'
+            || learningState.evidenceConfidence === 'insufficient'
+            ? learningState.evidenceConfidence
+            : 'insufficient';
+          const hasObservedVocabulary = learningState.vocabularyMetric === 'observed_unique_words_v1';
+          const hasEnoughSamples = evidenceSampleCount >= 3 && evidenceConfidence !== 'insufficient';
+          const score = (key: string) => typeof learningState[key] === 'number'
+            ? Math.round(Math.min(1, Math.max(0, learningState[key] as number)) * 100)
+            : null;
 
           // 整理最终的 profile
           setProfile({
-            cefr_level: profileData?.cefr_level || 'A1',
-            known_vocabulary_size: profileData?.known_vocabulary_size || 500,
+            cefr_level: hasEnoughSamples ? profileData?.cefr_level : null,
+            known_vocabulary_size: hasObservedVocabulary
+              ? Number(learningState.observedVocabularySize ?? profileData?.known_vocabulary_size ?? 0)
+              : null,
             strengths: strengthsList,
             weaknesses: weaknessesList,
             hasEnoughSamples,
+            evidenceSampleCount,
+            evidenceConfidence,
+            totalWordsObserved: typeof learningState.evidenceTotalWords === 'number'
+              ? learningState.evidenceTotalWords
+              : 0,
+            scores: {
+              fluency: score('recentFluency'),
+              accuracy: score('recentAccuracy'),
+              complexity: score('recentComplexity'),
+            },
           });
 
           setGrammarPoints(pointsList.length > 0 ? pointsList : ['样本积累中']);
@@ -243,11 +271,15 @@ export function ProfileSection() {
         console.error('Error fetching profile data:', err);
         if (mounted) {
           setProfile({
-            cefr_level: 'A1',
-            known_vocabulary_size: 500,
+            cefr_level: null,
+            known_vocabulary_size: null,
             strengths: ['画像数据暂时没有加载成功。'],
             weaknesses: ['请稍后重试，或先继续完成一轮对话。'],
             hasEnoughSamples: false,
+            evidenceSampleCount: 0,
+            evidenceConfidence: 'insufficient',
+            totalWordsObserved: 0,
+            scores: { fluency: null, accuracy: null, complexity: null },
           });
           setGrammarPoints(['加载失败']);
           setSampleStats({ sessionCount: 0, errorCount: 0 });
@@ -262,35 +294,13 @@ export function ProfileSection() {
     return () => { mounted = false; };
   }, [activeSection, currentUserId]);
 
-  const cefr = profile?.cefr_level || 'A1';
-  
-  // 1. 表达流利度：根据 CEFR 固定基准分 (项目为纯文本，故以流利度替代发音)
-  const fluencyBase: Record<string, number> = {
-    'A1': 55, 'A2': 65, 'B1': 75, 'B2': 85, 'C1': 92, 'C2': 96
-  };
-  const fluencyScore = fluencyBase[cefr] || 60;
-
-  // 2. 语法句法：根据 CEFR 水平计算
-  const grammarBase: Record<string, number> = {
-    'A1': 50, 'A2': 62, 'B1': 72, 'B2': 82, 'C1': 90, 'C2': 95
-  };
-  const grammarScore = grammarBase[cefr] || 60;
-
-  // 3. 词汇深度：根据 CEFR 基准进行评估，避免 A1 级别用户出现 80%+ 词汇深度的逻辑自相矛盾 Bug
-  const vocabSize = profile?.known_vocabulary_size || 500;
-  const vocabularyBase: Record<string, number> = {
-    'A1': 52, 'A2': 64, 'B1': 74, 'B2': 84, 'C1': 91, 'C2': 96
-  };
-  const baseVocabScore = vocabularyBase[cefr] || 60;
-  
-  // 根据真实词汇量进行微调 (期望词汇量: A1: 500, A2: 1500, B1: 3000, B2: 6000, C1: 10000)
-  const expectedVocab: Record<string, number> = {
-    'A1': 500, 'A2': 1500, 'B1': 3000, 'B2': 6000, 'C1': 10000, 'C2': 15000
-  };
-  const expected = expectedVocab[cefr] || 1000;
-  const ratio = vocabSize / expected;
-  const adjustment = Math.min(4, Math.max(-4, Math.round((ratio - 1) * 3)));
-  const vocabularyScore = Math.min(98, Math.max(45, baseVocabScore + adjustment));
+  const cefr = typeof profile?.cefr_level === 'string' ? profile.cefr_level : null;
+  const fluencyScore = typeof profile?.scores?.fluency === 'number' ? profile.scores.fluency : null;
+  const grammarScore = typeof profile?.scores?.accuracy === 'number' ? profile.scores.accuracy : null;
+  const complexityScore = typeof profile?.scores?.complexity === 'number' ? profile.scores.complexity : null;
+  const vocabSize = typeof profile?.known_vocabulary_size === 'number'
+    ? profile.known_vocabulary_size
+    : null;
 
   const formatVocabularySize = (size: number) => {
     if (size >= 1000) {
@@ -302,23 +312,27 @@ export function ProfileSection() {
   const hasEnoughSamples = Boolean(profile?.hasEnoughSamples);
   const primaryFocus = hasEnoughSamples
     ? (grammarPoints.find(point => point !== '样本积累中') || '自然对话表达')
-    : '完成 3 轮自然对话';
+    : '完成至少 3 轮英语对话并结算';
 
   const generateReportText = () => {
     if (!profile) return '';
     const pointsStr = grammarPoints.join('、');
     const weaknessesStr = profile.weaknesses.map((w: string, i: number) => `  ${i + 1}. ${w}`).join('\n');
     if (!hasEnoughSamples) {
-      return `这是我的英语口语练习起点，请先跟我完成几轮自然对话，再根据表现生成画像：
+      return `这是我的英语口语练习起点。旧版推算数据已隐藏，请先积累一轮可核验的对话样本：
 
-- 当前状态：样本积累中
+- 当前状态：证据积累中
 - 建议方式：先用轻松日常话题聊天，不要急着纠错
-- 下一步目标：完成 3 轮自然对话后，再总结我的常见表达习惯`;
+- 下一步目标：至少完成 3 轮、25 个英文词并结算，再总结我的常见表达习惯`;
     }
+
+    const confidenceLabels: Record<string, string> = { medium: '中', low: '低', insufficient: '不足' };
     
     return `这是我的英语口语表现与探索记录，接下来请根据这个跟我练习口语：
 
-- 口语境界 (CEFR)：${profile.cefr_level} (预估词汇量: ${profile.known_vocabulary_size})
+- CEFR 初步估计：${profile.cefr_level}（置信度：${confidenceLabels[profile.evidenceConfidence] || '低'}）
+- 最近会话已观察词汇：${profile.known_vocabulary_size} 个去重词（不是总词汇量）
+- 最近会话语言样本：${profile.totalWordsObserved} 词 / ${profile.evidenceSampleCount} 轮回答
 - 画像样本：${sampleStats.sessionCount} 次对话 / ${sampleStats.errorCount} 条表达记录
 - 最近更新：${formatUpdatedAt(lastUpdatedAt)}
 - 本周化用表达点：${pointsStr}
@@ -448,7 +462,7 @@ ${weaknessesStr}
               <div className="mb-4 md:mb-6 rounded-2xl border border-[#1A1A1A] bg-[#060606] px-3 py-2">
                 <div className="flex items-center justify-between gap-3 text-[10px] font-mono">
                   <span className={hasEnoughSamples ? 'text-[#00FF9D]' : 'text-[#FFB020]'}>
-                    {hasEnoughSamples ? '画像已生成' : '样本积累中'}
+                    {hasEnoughSamples ? '画像已有证据' : '画像待积累'}
                   </span>
                   <span className="text-[#555555]">更新 {formatUpdatedAt(lastUpdatedAt)}</span>
                 </div>
@@ -461,12 +475,12 @@ ${weaknessesStr}
                 <div>
                   <div className="flex justify-between text-xs mb-2">
                     <span className="text-[#888888] uppercase tracking-wider">表达流利度</span>
-                    <span className="font-mono text-[#00E5FF]">{fluencyScore}%</span>
+                    <span className="font-mono text-[#00E5FF]">{fluencyScore === null ? '—' : `${fluencyScore}%`}</span>
                   </div>
                   <div className="w-full h-1 bg-[#0A0A0A] rounded-full overflow-hidden">
                     <motion.div 
                       initial={{ width: 0 }} 
-                      whileInView={{ width: `${fluencyScore}%` }} 
+                      whileInView={{ width: `${fluencyScore ?? 0}%` }}
                       transition={{ duration: 1, delay: 0.2 }} 
                       className="h-full bg-[#00E5FF]" 
                     />
@@ -476,12 +490,12 @@ ${weaknessesStr}
                 <div>
                   <div className="flex justify-between text-xs mb-2">
                     <span className="text-[#888888] uppercase tracking-wider">语法句法</span>
-                    <span className="font-mono text-[#00FF9D]">{grammarScore}%</span>
+                    <span className="font-mono text-[#00FF9D]">{grammarScore === null ? '—' : `${grammarScore}%`}</span>
                   </div>
                   <div className="w-full h-1 bg-[#0A0A0A] rounded-full overflow-hidden">
                     <motion.div 
                       initial={{ width: 0 }} 
-                      whileInView={{ width: `${grammarScore}%` }} 
+                      whileInView={{ width: `${grammarScore ?? 0}%` }}
                       transition={{ duration: 1, delay: 0.4 }} 
                       className="h-full bg-[#00FF9D]" 
                     />
@@ -490,13 +504,13 @@ ${weaknessesStr}
 
                 <div>
                   <div className="flex justify-between text-xs mb-2">
-                    <span className="text-[#888888] uppercase tracking-wider">词汇深度</span>
-                    <span className="font-mono text-[#FFFFFF]">{vocabularyScore}%</span>
+                    <span className="text-[#888888] uppercase tracking-wider">表达复杂度</span>
+                    <span className="font-mono text-[#FFFFFF]">{complexityScore === null ? '—' : `${complexityScore}%`}</span>
                   </div>
                   <div className="w-full h-1 bg-[#0A0A0A] rounded-full overflow-hidden">
                     <motion.div 
                       initial={{ width: 0 }} 
-                      whileInView={{ width: `${vocabularyScore}%` }} 
+                      whileInView={{ width: `${complexityScore ?? 0}%` }}
                       transition={{ duration: 1, delay: 0.6 }} 
                       className="h-full bg-[#FFFFFF]" 
                     />
@@ -636,8 +650,8 @@ ${weaknessesStr}
               className="bg-[#0D0D0D] border border-[#1A1A1A] p-4 md:p-6 rounded-3xl flex flex-col items-center justify-center text-center shadow-sm"
             >
               <Activity className="w-6 h-6 text-[#00FF9D] mb-3" />
-              <span className="text-2xl font-mono mb-1 text-[#FFFFFF] font-bold">{formatVocabularySize(vocabSize)}</span>
-              <span className="text-[10px] font-mono tracking-widest text-[#888888] uppercase">词汇结晶</span>
+              <span className="text-2xl font-mono mb-1 text-[#FFFFFF] font-bold">{vocabSize === null ? '—' : formatVocabularySize(vocabSize)}</span>
+              <span className="text-[10px] font-mono tracking-widest text-[#888888] uppercase">最近会话观察词</span>
             </motion.div>
 
             <motion.div
@@ -648,8 +662,8 @@ ${weaknessesStr}
             >
               <div className="absolute inset-0 bg-[#00FF9D]/5" />
               <Zap className="w-6 h-6 text-[#00FF9D] mb-3 relative z-10" />
-              <span className="text-2xl font-mono mb-1 text-[#FFFFFF] font-bold relative z-10">{profile?.cefr_level || 'A1'}</span>
-              <span className="text-[10px] font-mono tracking-widest text-[#00FF9D] relative z-10 uppercase">口语境界</span>
+              <span className="text-2xl font-mono mb-1 text-[#FFFFFF] font-bold relative z-10">{cefr || '待测'}</span>
+              <span className="text-[10px] font-mono tracking-widest text-[#00FF9D] relative z-10 uppercase">CEFR 初步估计</span>
             </motion.div>
           </div>
 
