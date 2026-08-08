@@ -379,7 +379,9 @@ export async function POST(request: Request) {
       }
     }
     const isAssessment = isEnglish && (sessionTheme === 'English Level Placement Assessment' || sessionData.current_knowledge_node_id === 'placement-assessment')
-    const activeIsAssessment = isAssessment && !continueChatting
+    // 前端已不再创建测评会话；恢复/继续旧测评会话时按自由对话继续，
+    // 避免"测评官"每轮追问、用户答完又问的循环。仅全新会话（无历史消息）才允许测评模式。
+    const activeIsAssessment = isAssessment && !continueChatting && (historyMessages?.length ?? 0) === 0
 
     const sessionHistory: Message[] = (historyMessages || []).map((m: any) => ({
       id: m.id,
@@ -624,7 +626,7 @@ export async function POST(request: Request) {
 
             if (meaningful.length > 0) {
               const contextBlock = meaningful.map(m => `- "${m}"`).join('\n')
-              userContextPrompt = `[User's Personal Context — things they mentioned in previous conversations]:\n${contextBlock}` + (userContextPrompt ? '\n\n' + userContextPrompt : '')
+              userContextPrompt = `[User's Personal Context — background topics from previous conversations, ONLY for choosing what to talk about. NEVER quote these messages verbatim, NEVER claim the user "always says/always said" something, and NEVER present them as facts the user stated this session]:\n${contextBlock}` + (userContextPrompt ? '\n\n' + userContextPrompt : '')
             }
           }
         }
@@ -1042,7 +1044,8 @@ Greeting prompt guidelines based on the "context_summary" in COACHING_CONTEXT:
   * Connect naturally to the starter topic in 2-3 sentences.
 - If context_summary has content (Returning User):
   * Greet them warmly like an old friend who remembers them${userNickname ? `, using their nickname "${userNickname}"` : ''}.
-  * Naturally refer to a past scenario, weakness, or topic (as detailed in context_summary), but make it sound conversational (e.g., "I was thinking about our chat on..." or "Last time we talked about...").
+  * You may reference at most ONE concrete past topic from context_summary, in a natural single line (e.g., "I was thinking about our chat on..." or "Last time we talked about...").
+  * NEVER claim the user "always says/always said" something, NEVER quote their past words verbatim, and NEVER invent details that are not in context_summary.
   * DO NOT use system-like phrases like "according to your records" or "based on your profile".
   * Keep it concise (at most 2-3 sentences).
 
