@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { NextRequest } from 'next/server'
 import { POST as speakPOST } from '../app/api/voice/speak/route'
 import { POST as transcribePOST } from '../app/api/voice/transcribe/route'
 import { encodeAnonymousIdentity } from '../lib/server/anonymous-identity'
@@ -6,12 +7,14 @@ import { encodeAnonymousIdentity } from '../lib/server/anonymous-identity'
 const originalApiKey = process.env.DEEPGRAM_API_KEY
 const originalIdentitySecret = process.env.LEARNINY_IDENTITY_SECRET
 
-function authenticatedRequest(url: string, init?: RequestInit): Request {
+type NextRequestInit = ConstructorParameters<typeof NextRequest>[1]
+
+function authenticatedRequest(url: string, init?: NextRequestInit): NextRequest {
   const identity = encodeAnonymousIdentity({
     userId: 'anon_voice_test',
     expiresAt: Date.now() + 60_000,
   })
-  return new Request(url, {
+  return new NextRequest(url, {
     ...init,
     headers: {
       ...(init?.headers || {}),
@@ -38,7 +41,7 @@ describe('Deepgram voice proxy routes', () => {
     it('rejects callers without a signed Learniny identity', async () => {
       const fetchSpy = vi.spyOn(globalThis, 'fetch')
       const response = await speakPOST(
-        new Request('http://localhost/api/voice/speak', {
+        new NextRequest('http://localhost/api/voice/speak', {
           method: 'POST',
           body: JSON.stringify({ text: 'hello' }),
         }),
@@ -121,7 +124,7 @@ describe('Deepgram voice proxy routes', () => {
     it('rejects callers without a signed Learniny identity', async () => {
       const fetchSpy = vi.spyOn(globalThis, 'fetch')
       const response = await transcribePOST(
-        new Request('http://localhost/api/voice/transcribe', {
+        new NextRequest('http://localhost/api/voice/transcribe', {
           method: 'POST',
           body: audioForm(),
         }),
