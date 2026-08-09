@@ -5,6 +5,7 @@
 
 import { create } from 'zustand'
 import type { LearningSession, Message, Photo, PracticeTask, Discovery, ModuleType } from '../core/models/session'
+import type { LearningContract } from '../lib/learning/learning-contract'
 
 export interface SessionStore {
   // --- 模块 ---
@@ -70,6 +71,19 @@ export interface SessionStore {
   activeChatSessionId: string | null
   setActiveChatSessionId: (id: string | null) => void
 
+  // --- 选中的重演目标错题 ---
+  activeReviewTarget: {
+    id: string
+    originalText: string
+    correctedText: string
+    category: string
+  } | null
+  setActiveReviewTarget: (target: SessionStore['activeReviewTarget']) => void
+
+  // --- 当前会话的学习契约（AI 推断，用户可修改） ---
+  learningContract: LearningContract | null
+  setLearningContract: (contract: LearningContract | null) => void
+
   // --- 重置 ---
   resetSession: () => void
 }
@@ -92,6 +106,12 @@ export const useSessionStore = create<SessionStore>((set) => ({
   // Default lite mode ON for new users — prevents Three.js download until user opts in
   activeChatSessionId: null,
   setActiveChatSessionId: (activeChatSessionId) => set({ activeChatSessionId }),
+
+  activeReviewTarget: null,
+  setActiveReviewTarget: (activeReviewTarget) => set({ activeReviewTarget }),
+
+  learningContract: null,
+  setLearningContract: (learningContract) => set({ learningContract }),
 
   isLiteMode: typeof window === 'undefined' || localStorage.getItem('learniny_lite_mode') !== '0',
   setLiteMode: (lite) => {
@@ -150,6 +170,7 @@ export const useSessionStore = create<SessionStore>((set) => ({
       phase: 'welcome',
       currentPhotoIndex: 0,
       summaryData: null,
+      learningContract: null,
       // Keep module selection across sessions
       module: state.module,
     })),

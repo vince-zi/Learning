@@ -36,10 +36,12 @@ export function getReviewCheckpoint(
   const masteryLevelValue = record.mastery_level ?? record.masteryLevel
   const nextReviewAtValue = record.next_review_at ?? record.nextReviewAt
 
-  if (notedByUser === true) return 'mastered'
+  const masteryLevel = typeof masteryLevelValue === 'number' ? masteryLevelValue : 0
+  // Legacy noted_by_user records without a mastery column remain mastered, but
+  // an explicit L0 must not render as the contradictory "mastered · L0/3".
+  if (notedByUser === true && masteryLevelValue !== 0) return 'mastered'
   if (errorPattern?.endsWith(':stage-1')) return 'transfer'
 
-  const masteryLevel = typeof masteryLevelValue === 'number' ? masteryLevelValue : 0
   const nextReviewAt = nextReviewAtValue ? Date.parse(nextReviewAtValue) : Number.NaN
   if (masteryLevel > 0 && Number.isFinite(nextReviewAt) && nextReviewAt > now.getTime()) {
     return 'scheduled'

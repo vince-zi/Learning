@@ -4,11 +4,24 @@
 // ============================================================
 
 import type { AIProvider, ChatParams, ChatResponse, ImageAnalysisParams, ImageAnalysis } from './provider-interface'
+import { AIProviderError } from './provider-interface'
+
+function assertMockEnabled(): void {
+  if (process.env.ALLOW_MOCK_AI !== 'true') {
+    throw new AIProviderError(
+      'Mock AI is disabled. Set ALLOW_MOCK_AI=true only for explicit local testing.',
+      'mock',
+      503,
+      false,
+    )
+  }
+}
 
 export const mockAdapter: AIProvider = {
   name: 'mock',
 
   async chat(params: ChatParams): Promise<ChatResponse> {
+    assertMockEnabled()
     console.log('[AI] Using Mock Provider Chat')
     
     let lastUserMessage = params.messages[params.messages.length - 1]?.content || ''
@@ -24,10 +37,9 @@ export const mockAdapter: AIProvider = {
                       
     let content = ''
     if (isEnglish) {
-      // 模拟英语助手的回复风格，且包含中英文括号释义
-      content = `Hello! This is a mock AI response (这是一个模拟的 AI 回复) to help you test the system flow (帮助你测试系统流程). I received your input (我收到了你的输入): "${lastUserMessage}". We can keep talking (我们可以继续聊) to trigger the interactive challenge modal (来触发互动的挑战弹窗) or assessment summaries (或者定级总结报告)!`
+      content = `This is a mock AI response for explicit local testing. I received: "${lastUserMessage}".`
     } else {
-      content = `【模拟摄影回复】收到您的消息：“${lastUserMessage}”。作为一个本地模拟伙伴，我很乐意与您探讨摄影技巧。请继续尝试对话以触发拍摄练习或查看今日发现！`
+      content = `【模拟回复】收到您的消息：“${lastUserMessage}”。让我们继续探讨体验！`
     }
 
     // 模拟一些延迟
@@ -43,6 +55,7 @@ export const mockAdapter: AIProvider = {
   },
 
   async analyzeImage(params: ImageAnalysisParams): Promise<ImageAnalysis> {
+    assertMockEnabled()
     console.log('[AI] Using Mock Provider Image Analysis')
     
     await new Promise((resolve) => setTimeout(resolve, 1000))

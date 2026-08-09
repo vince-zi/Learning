@@ -1,12 +1,30 @@
 'use client';
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { Send, Lightbulb, Languages, Sparkles, MessageSquare, CheckCircle2, Info, Mic, MicOff, Volume2, VolumeX, Loader2 } from 'lucide-react';
+import { Send, Lightbulb, Languages, Sparkles, MessageSquare, CheckCircle2, Info, Mic, MicOff, Volume2, VolumeX, Loader2, Target } from 'lucide-react';
 import { useSessionStore } from '@/store/session-store';
 import { getUserId, setUserId } from '@/lib/user-id';
 import { CelebrationBubble } from '@/components/chat/CelebrationBubble';
 import type { CelebrationData } from '@/components/chat/CelebrationBubble';
+import { ReviewGrowthNotice } from '@/components/chat/ReviewGrowthNotice';
+import {
+  parseReviewGrowthEvidence,
+  type ReviewGrowthEvidence,
+} from '@/lib/review/growth-evidence';
+import {
+  LEARNING_CONTRACT_OPENING,
+  LEARNING_GOALS,
+  LEARNING_GOAL_LABELS,
+  LEARNING_PACES,
+  LEARNING_PACE_LABELS,
+  LEARNING_SUPPORT_LEVELS,
+  LEARNING_SUPPORT_LABELS,
+  inferLearningContract,
+  learningContractSummary,
+  normalizeLearningContract,
+  type LearningContract,
+} from '@/lib/learning/learning-contract';
 
 const ERROR_HINT_MAP: Record<string, { short: string; tip: string }> = {
   'grammar-tense':       { short: '时态', tip: '什么时候发生的事，动词就要穿什么衣服。昨天的事 → 过去式(went/did)；正在发生 → 进行时(going)；平时常做的事 → 现在式(go)。' },
@@ -38,6 +56,14 @@ function markHintUnderstood(errorType: string): Set<string> {
 type VoiceEngine = 'browser' | 'deepgram';
 
 const VOICE_ENGINE_KEY = 'learniny_voice_engine';
+
+const QUICK_START_OPTIONS = [
+  { label: '先敢于开口', intent: '我基础不多，想先轻松开口，请给我一些中文辅助。' },
+  { label: '日常交流', intent: '我想练习日常生活中的自然英语对话。' },
+  { label: '雅思备考', intent: '我正在准备雅思，希望从口语场景开始练习。' },
+  { label: '出国场景', intent: '我想练习出国旅行和生活会用到的英语。' },
+  { label: '工作英语', intent: '我想练习工作、会议和面试场景中的英语。' },
+] as const;
 
 function isNativeApp(): boolean {
   if (typeof window === 'undefined') return false;
@@ -187,6 +213,7 @@ function MessageBubble({
 
   return (
     <motion.div
+      id={`msg-${msg.id}`}
       initial={{ opacity: 0, y: 10 }}
       animate={{ opacity: 1, y: 0 }}
       className={`flex flex-col w-full mb-4 ${isUser ? 'items-end' : 'items-start'}`}
@@ -314,7 +341,21 @@ function MessageBubble({
 }
 
 export function PracticeSection() {
-  const { messages, addMessage, isThinking, setThinking, session, setSession, summaryData, setSummaryData } = useSessionStore();
+  const {
+    messages,
+    addMessage,
+    isThinking,
+    setThinking,
+    session,
+    setSession,
+    summaryData,
+    setSummaryData,
+    activeChatSessionId,
+    activeReviewTarget,
+    setActiveReviewTarget,
+    learningContract,
+    setLearningContract,
+  } = useSessionStore();
   
   const [langPref, setLangPref] = useState<'chinese' | 'balanced' | 'english'>(() => {
     if (typeof window === 'undefined') return 'balanced';
@@ -339,9 +380,22 @@ export function PracticeSection() {
     toastTimeoutRef.current = setTimeout(() => setLangSwitchToast(null), 2800);
   };
 
+  const applyLearningContract = (contract: LearningContract, notifyLanguageChange = false) => {
+    setLearningContract(contract);
+    if (notifyLanguageChange) {
+      handleLangPrefChange(contract.support);
+    } else {
+      setLangPref(contract.support);
+      localStorage.setItem('learniny_lang_pref', contract.support);
+    }
+  };
+
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [lastSessionId, setLastSessionId] = useState<string | null>(null);
   const [isInitializing, setIsInitializing] = useState(false);
+  const [reviewGrowthNotice, setReviewGrowthNotice] = useState<ReviewGrowthEvidence | null>(null);
+  const autoStartedReviewTargetRef = useRef<string | null>(null);
+  const greetingStartedSessionRef = useRef<string | null>(null);
 
   const [input, setInput] = useState('');
 
@@ -350,6 +404,11 @@ export function PracticeSection() {
   const [playingLoadingId, setPlayingLoadingId] = useState<string | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [asrError, setAsrError] = useState<string | null>(null);
+  const [chatError, setChatError] = useState<{ message: string; canRetry?: boolean; lastInput?: string } | null>(null);
+  const [greetingRetryNonce, setGreetingRetryNonce] = useState(0);
+  const [isContractEditorOpen, setIsContractEditorOpen] = useState(false);
+  const [contractDraft, setContractDraft] = useState<LearningContract | null>(null);
+  const practiceTurnNumberRef = useRef(0);
 
   // 语音录音 (ASR) 状态 (使用浏览器原生 Web Speech API)
   const [isRecording, setIsRecording] = useState(false);
@@ -456,10 +515,20 @@ export function PracticeSection() {
         setPlayingId(id);
       })
       .catch((err) => {
-        console.error('[Deepgram TTS Error]', err);
+        console.warn('[TTS Server Unconfigured, fallback to Web Speech API]:', err);
         setPlayingLoadingId(null);
+        if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+          window.speechSynthesis.cancel();
+          const utterance = new SpeechSynthesisUtterance(cleanPlaybackText(text));
+          utterance.lang = 'en-US';
+          utterance.rate = 0.95;
+          utterance.onend = () => setPlayingId(null);
+          utterance.onerror = () => setPlayingId(null);
+          window.speechSynthesis.speak(utterance);
+          setPlayingId(id);
+          return;
+        }
         setPlayingId(null);
-        setAsrError(err instanceof Error && err.message ? `朗读失败：${err.message}` : '朗读失败，请稍后重试');
       });
   };
 
@@ -517,7 +586,7 @@ export function PracticeSection() {
     };
 
     utterance.onerror = (e) => {
-      console.error('[SpeechSynthesis Error]', e);
+      console.warn('[SpeechSynthesis Error]', e);
       setPlayingLoadingId(null);
       setPlayingId(null);
     };
@@ -635,7 +704,21 @@ export function PracticeSection() {
               const data = await res.json();
               if (data && typeof data.error === 'string' && data.error) detail = data.error;
             } catch {}
-            throw new Error(detail);
+
+            if (res.status === 503 && /not configured/i.test(detail)) {
+              const browserRecognitionAvailable = Boolean(recognitionRef.current);
+              setVoiceEngine('browser');
+              try {
+                localStorage.setItem(VOICE_ENGINE_KEY, 'browser');
+              } catch {}
+              setAsrError(browserRecognitionAvailable
+                ? 'AI 语音识别尚未配置，已自动切换为浏览器语音。请再点击一次麦克风。'
+                : 'AI 语音识别尚未配置，当前浏览器也不支持原生识别，请先使用键盘输入。');
+              return;
+            }
+
+            setAsrError(`语音识别失败：${detail}`);
+            return;
           }
           const data = await res.json();
           const transcript = data && typeof data.text === 'string' ? data.text.trim() : '';
@@ -656,7 +739,7 @@ export function PracticeSection() {
             setAsrError('未识别到说话内容，请再试一次');
           }
         } catch (err) {
-          console.error('[Deepgram ASR Error]', err);
+          console.warn('[Deepgram ASR Error]', err);
           setAsrError(err instanceof Error && err.message ? `语音识别失败：${err.message}` : '语音识别失败，请稍后重试');
         } finally {
           setIsTranscribing(false);
@@ -770,8 +853,21 @@ export function PracticeSection() {
         }
         if (data.messages && data.messages.length > 0) {
           useSessionStore.getState().setMessages(data.messages);
+          const firstUserMessage = data.messages.find((message: { role?: string; content?: string }) => (
+            message.role === 'user' && typeof message.content === 'string' && message.content.trim()
+          ));
+          if (firstUserMessage?.content && !activeReviewTarget) {
+            applyLearningContract(inferLearningContract(firstUserMessage.content));
+            // A resumed legacy session is already beyond the three-turn welcome window.
+            practiceTurnNumberRef.current = 4;
+          } else {
+            setLearningContract(null);
+            practiceTurnNumberRef.current = 0;
+          }
         } else {
           useSessionStore.getState().setMessages([]);
+          setLearningContract(null);
+          practiceTurnNumberRef.current = 0;
         }
       })
       .catch(err => {
@@ -785,8 +881,12 @@ export function PracticeSection() {
       });
   };
 
-  const handleStartNewSession = () => {
+  const handleStartNewSession = useCallback(() => {
     setIsInitializing(true);
+    setChatError(null);
+    useSessionStore.getState().setLearningContract(null);
+    practiceTurnNumberRef.current = 0;
+    setReviewGrowthNotice(null);
     celebrationShownRef.current = false;
     setCelebrationBubbles([]);
     fetch('/api/sessions', {
@@ -794,11 +894,17 @@ export function PracticeSection() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         module: 'english',
-        theme: 'Free Conversation',
+        theme: activeReviewTarget ? `Review Replay: ${activeReviewTarget.id}` : 'Free Conversation',
         userId: getUserId() || undefined,  // 传入已登录用户的真实 ID
       })
     })
-      .then(res => res.json())
+      .then(async res => {
+        const data = await res.json().catch(() => null);
+        if (!res.ok || !data?.success || !data?.session) {
+          throw new Error(data?.error || '创建对话失败，请稍后重试');
+        }
+        return data;
+      })
       .then(data => {
         if (data.success && data.session) {
           const sessId = data.session.id;
@@ -815,9 +921,28 @@ export function PracticeSection() {
           }
         }
       })
-      .catch(err => console.error(err))
+      .catch(err => {
+        console.error(err);
+        setChatError({
+          message: err instanceof Error && err.message ? err.message : '创建对话失败，请稍后重试',
+          canRetry: true,
+          lastInput: '[START_SESSION]',
+        });
+      })
       .finally(() => setIsInitializing(false));
-  };
+  }, [activeReviewTarget, setSession]);
+
+  const activeReviewTargetId = activeReviewTarget?.id || null;
+  useEffect(() => {
+    if (!activeReviewTargetId) {
+      autoStartedReviewTargetRef.current = null;
+      return;
+    }
+    if (activeChatSessionId || isInitializing || autoStartedReviewTargetRef.current === activeReviewTargetId) return;
+
+    autoStartedReviewTargetRef.current = activeReviewTargetId;
+    handleStartNewSession();
+  }, [activeChatSessionId, activeReviewTargetId, isInitializing, handleStartNewSession]);
 
   const handleResumeLastSession = () => {
     if (lastSessionId) {
@@ -837,8 +962,9 @@ export function PracticeSection() {
   useEffect(() => {
     if (expandedDiffId) {
       const timer = setTimeout(() => {
-        if (containerRef.current) {
-          containerRef.current.scrollTo({ top: containerRef.current.scrollHeight, behavior: 'smooth' });
+        const el = document.getElementById(`msg-${expandedDiffId}`);
+        if (el) {
+          el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
         }
       }, 150);
       return () => clearTimeout(timer);
@@ -847,10 +973,12 @@ export function PracticeSection() {
   
   // Trigger greeting automatically when starting a new session or loading an empty session
   useEffect(() => {
-    if (activeSessionId && messages.length === 0 && !isThinking && !isInitializing) {
+    if (activeSessionId && messages.length === 0 && !isInitializing && greetingStartedSessionRef.current !== activeSessionId) {
+      greetingStartedSessionRef.current = activeSessionId;
       let active = true;
       const sendInitSignal = async () => {
         setThinking(true);
+        setChatError(null);
         try {
           const res = await fetch('/api/chat', {
             method: 'POST',
@@ -862,9 +990,10 @@ export function PracticeSection() {
               module: 'english',
               roundNumber: 1,
               explanationPreference: langPref,
+              activeReviewTarget: useSessionStore.getState().activeReviewTarget || undefined,
             }),
           });
-          if (!res.ok) throw new Error('Init API request failed');
+          if (!res.ok) throw new Error('初始化对话失败，请检查网络后重试');
           const data = await res.json();
           if (active && data.success && data.message) {
             addMessage({
@@ -876,10 +1005,18 @@ export function PracticeSection() {
               createdAt: new Date().toISOString(),
             });
           }
-        } catch (err) {
+        } catch (err: any) {
           console.error('Failed to send init signal:', err);
+          if (active) {
+            greetingStartedSessionRef.current = null;
+            setChatError({
+              message: err instanceof Error && err.message ? err.message : '初始化对话失败，请检查网络后重试',
+              canRetry: true,
+              lastInput: '[INIT_FREE_CONVERSATION]',
+            });
+          }
         } finally {
-          setThinking(false);  // always reset — addMessage may trigger cleanup
+          if (active) setThinking(false);
         }
       };
       sendInitSignal();
@@ -887,7 +1024,7 @@ export function PracticeSection() {
         active = false;
       };
     }
-  }, [activeSessionId, messages.length, isInitializing]);
+  }, [activeReviewTargetId, activeSessionId, addMessage, greetingRetryNonce, isInitializing, langPref, messages.length, setThinking]);
 
   const handleInputFocus = () => {
     for (const delay of [100, 250, 450]) {
@@ -902,9 +1039,19 @@ export function PracticeSection() {
     }
   };
 
-  const handleSend = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (useSessionStore.getState().isThinking || !input.trim() || !activeSessionId) return;
+  const sendMessage = async (rawText: string) => {
+    const userText = rawText.trim();
+    if (useSessionStore.getState().isThinking || !userText || !activeSessionId) return;
+
+    const contractForRequest = learningContract;
+    const isContractBootstrap = !activeReviewTarget && !contractForRequest;
+    const previousPracticeTurn = practiceTurnNumberRef.current;
+    const nextPracticeTurn = !isContractBootstrap && !activeReviewTarget
+      ? previousPracticeTurn + 1
+      : 0;
+    if (!isContractBootstrap && !activeReviewTarget) {
+      practiceTurnNumberRef.current = nextPracticeTurn;
+    }
 
     // Save session ID to localStorage ONLY when user actually sends a message!
     if (localStorage.getItem('learniny_last_session_id') !== activeSessionId) {
@@ -913,7 +1060,6 @@ export function PracticeSection() {
       setLastSessionId(activeSessionId);
     }
 
-    const userText = input;
     const userMsgId = `user_${Date.now()}`;
     setInput('');
     setThinking(true);
@@ -931,7 +1077,7 @@ export function PracticeSection() {
 
     try {
       // In pure English immersion mode, skip frontend analysis UI entirely
-      const isImmersionMode = langPref === 'english';
+      const isImmersionMode = (contractForRequest?.support || langPref) === 'english';
 
       const chatRes = await fetch('/api/chat', {
         method: 'POST',
@@ -942,18 +1088,35 @@ export function PracticeSection() {
           userMessage: userText,
           module: 'english',
           roundNumber: messages.filter(m => m.role === 'user').length + 1,
-          explanationPreference: langPref,
+          explanationPreference: contractForRequest?.support || langPref,
+          activeReviewTarget: activeReviewTarget || undefined,
+          learningContract: contractForRequest || undefined,
+          contractBootstrap: isContractBootstrap,
+          practiceTurnNumber: nextPracticeTurn,
         }),
       });
 
-      if (!chatRes.ok) throw new Error('API request failed');
+      if (!chatRes.ok) {
+        let errDetail = '消息发送失败，请稍后重试';
+        try {
+          const errData = await chatRes.json();
+          if (errData && typeof errData.message === 'string') errDetail = errData.message;
+        } catch {}
+        throw new Error(errDetail);
+      }
 
       const data = await chatRes.json();
+
+      const inferredContract = normalizeLearningContract(data.learningContract);
+      if (inferredContract) {
+        applyLearningContract(inferredContract);
+        if (isContractBootstrap) practiceTurnNumberRef.current = 0;
+      }
 
       if (data.message) {
         const aiMsgId = data.message.id || `ai_${Date.now()}`;
 
-        if (!isImmersionMode && data.detectedError) {
+        if (!isContractBootstrap && !data.confidenceWindow && !isImmersionMode && data.detectedError) {
           const det = data.detectedError;
           setMsgExtras(prev => ({
             ...prev,
@@ -967,7 +1130,7 @@ export function PracticeSection() {
               _hintText: det.hintText || undefined,
             },
           }));
-        } else if (!isImmersionMode && lastUserMsgIdRef.current) {
+        } else if (!isContractBootstrap && !data.confidenceWindow && !isImmersionMode && lastUserMsgIdRef.current) {
           // Ensure correct messages still get their green state
           setMsgExtras(prev => {
             if (prev[lastUserMsgIdRef.current!]) return prev; // analyze already set it
@@ -988,23 +1151,61 @@ export function PracticeSection() {
           createdAt: new Date().toISOString(),
         });
 
-        // 系统发现彩蛋：每会话最多一条，独立气泡呈现
-        if (data.celebration && !celebrationShownRef.current) {
+        const reviewEvidence = parseReviewGrowthEvidence(data.reviewEvidence);
+        if (reviewEvidence) {
+          // 规则引擎只记录成长证据；对话继续权始终留给用户。
+          setActiveReviewTarget(null);
+          setReviewGrowthNotice(reviewEvidence);
+        } else if (data.celebration && !celebrationShownRef.current) {
           celebrationShownRef.current = true;
           setCelebrationBubbles(prev => [...prev, { id: `celeb_${Date.now()}`, ...data.celebration }]);
         }
       }
-    } catch (err) {
-      console.error(err);
+    } catch (err: any) {
+      practiceTurnNumberRef.current = previousPracticeTurn;
+      console.error('handleSend error:', err);
+      setChatError({
+        message: err instanceof Error && err.message ? err.message : '消息发送失败，请检查网络后重试',
+        canRetry: true,
+        lastInput: userText,
+      });
     } finally {
       setThinking(false);
     }
+  };
+
+  const handleSend = (e: React.FormEvent) => {
+    e.preventDefault();
+    void sendMessage(input);
   };
 
   const extendedMessages: ExtendedMessage[] = messages.map(msg => ({
     ...msg,
     ...(msgExtras[msg.id] || {}),
   }));
+
+  const showQuickStartOptions = Boolean(
+    !activeReviewTarget &&
+    !learningContract &&
+    !messages.some(message => message.role === 'user') &&
+    messages.some(message => message.role === 'assistant' && message.content === LEARNING_CONTRACT_OPENING)
+  );
+
+  const openContractEditor = () => {
+    if (!learningContract) return;
+    setContractDraft({ ...learningContract });
+    setIsContractEditorOpen(true);
+  };
+
+  const saveContractDraft = () => {
+    if (!contractDraft) return;
+    applyLearningContract({
+      ...contractDraft,
+      source: 'user',
+      confidence: 1,
+    }, true);
+    setIsContractEditorOpen(false);
+  };
 
   const handleEndSession = async () => {
     if (!activeSessionId || isEndingSession) return;
@@ -1013,16 +1214,8 @@ export function PracticeSection() {
     const sessionIdToProcess = activeSessionId;
     const nodeToProcess = session?.currentKnowledgeNodeId || 'self-intro';
 
-    // 1. 立即跳转到首页，并开启后台加载 Modal
+    // 1. 开启后台加载 Modal
     setSummaryData({ isLoading: true });
-    
-    localStorage.removeItem('learniny_last_session_id');
-    setLastSessionId(null);
-    setActiveSessionId(null);
-    useSessionStore.getState().setActiveChatSessionId(null);
-    setSession(null);
-    useSessionStore.getState().setActiveSection('home');
-    setIsEndingSession(false);
 
     // 2. 在后台异步执行结算 API 调用
     try {
@@ -1082,6 +1275,14 @@ export function PracticeSection() {
           persistenceWarning: !archiveConfirmed ? '报告与会话归档都未确认成功。' : '会话已归档，但报告未确认保存。',
         });
       }
+
+      // 2.4 确认结算完成后，再清理本地 Session 并重定向至首页
+      localStorage.removeItem('learniny_last_session_id');
+      setLastSessionId(null);
+      setActiveSessionId(null);
+      useSessionStore.getState().setActiveChatSessionId(null);
+      setSession(null);
+      useSessionStore.getState().setActiveSection('home');
     } catch (err) {
       console.error('Error during async ending session:', err);
       setSummaryData({
@@ -1090,6 +1291,8 @@ export function PracticeSection() {
         isNotice: true,
         persistenceWarning: '未收到服务器的成功确认，因此没有把本轮显示为已归档。',
       });
+    } finally {
+      setIsEndingSession(false);
     }
   };
 
@@ -1141,44 +1344,8 @@ export function PracticeSection() {
         ) : (
           /* Normal Chat Interface */
           <>
-            {/* Fixed Top Bar — always visible */}
-            <div className="absolute top-0 left-0 right-0 z-20 flex justify-between items-center px-4 md:px-8 py-3.5 bg-gradient-to-b from-app-bg via-app-bg/95 to-transparent">
-              <span className="text-[10px] text-text-secondary/40 font-mono tracking-widest uppercase hidden sm:inline">Learning</span>
-              
-              {/* Language Preference Switcher */}
-              <div className="flex bg-[#0e0e0e]/80 backdrop-blur-xl border border-white/10 rounded-full p-1 text-[11px] font-medium text-text-secondary shadow-[inset_0_1px_2px_rgba(0,0,0,0.6)]">
-                <button
-                  onClick={() => handleLangPrefChange('chinese')}
-                  className={`px-3 py-1 rounded-full transition-all duration-300 cursor-pointer ${
-                    langPref === 'chinese'
-                      ? 'bg-brand-accent text-[#000000] font-bold shadow-[0_0_12px_rgba(0,255,157,0.4)] scale-105'
-                      : 'text-text-secondary hover:text-text-primary hover:bg-white/5'
-                  }`}
-                >
-                  🇨🇳 中文
-                </button>
-                <button
-                  onClick={() => handleLangPrefChange('balanced')}
-                  className={`px-3 py-1 rounded-full transition-all duration-300 cursor-pointer ${
-                    langPref === 'balanced'
-                      ? 'bg-brand-accent text-[#000000] font-bold shadow-[0_0_12px_rgba(0,255,157,0.4)] scale-105'
-                      : 'text-text-secondary hover:text-text-primary hover:bg-white/5'
-                  }`}
-                >
-                  ⚖️ 双语
-                </button>
-                <button
-                  onClick={() => handleLangPrefChange('english')}
-                  className={`px-3 py-1 rounded-full transition-all duration-300 cursor-pointer ${
-                    langPref === 'english'
-                      ? 'bg-brand-accent text-[#000000] font-bold shadow-[0_0_12px_rgba(0,255,157,0.4)] scale-105'
-                      : 'text-text-secondary hover:text-text-primary hover:bg-white/5'
-                  }`}
-                >
-                  🇬🇧 纯英
-                </button>
-              </div>
-
+            {/* Top Bar Actions */}
+            <div className="absolute top-4 left-0 right-0 z-30 px-6 max-w-4xl mx-auto flex items-center justify-end pointer-events-auto">
               <div className="flex items-center gap-2">
                 <button
                   onClick={() => setShowEndConfirm(true)}
@@ -1192,6 +1359,57 @@ export function PracticeSection() {
 
             {/* Chat Area */}
             <div ref={containerRef} className="flex-1 overflow-y-auto px-4 md:px-8 space-y-6 flex flex-col pb-24 pt-20 scrollbar-none">
+
+              {learningContract && !activeReviewTarget && (
+                <div className="mx-auto flex w-full max-w-xl items-center justify-between gap-3 rounded-2xl border border-brand-accent/20 bg-brand-accent/5 px-4 py-3 text-left shadow-[0_0_20px_rgba(0,255,157,0.08)]">
+                  <div className="flex min-w-0 items-center gap-3">
+                    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-brand-accent/10">
+                      <Target className="h-4 w-4 text-brand-accent" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-[10px] font-mono uppercase tracking-[0.16em] text-brand-accent/75">
+                        本轮学习建议
+                      </div>
+                      <div className="truncate text-xs font-medium text-text-primary">
+                        {learningContractSummary(learningContract)}
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={openContractEditor}
+                    className="shrink-0 rounded-full border border-white/10 px-3 py-1.5 text-[10px] font-medium text-text-secondary transition-colors hover:border-brand-accent/30 hover:text-brand-accent"
+                  >
+                    调整
+                  </button>
+                </div>
+              )}
+
+              {activeReviewTarget && (
+                <div className="mx-auto w-full max-w-xl bg-[#0D0D0D] border border-[#00FF9D]/35 rounded-2xl p-3.5 flex items-center justify-between shadow-[0_0_24px_rgba(0,255,157,0.12)] my-2">
+                  <div className="flex items-center gap-3 overflow-hidden">
+                    <div className="w-8 h-8 rounded-xl bg-[#00FF9D]/15 flex items-center justify-center flex-shrink-0">
+                      <Target className="w-4 h-4 text-[#00FF9D]" />
+                    </div>
+                    <div className="text-xs text-[#E0E0E0] truncate">
+                      <div className="flex items-center gap-1.5 font-bold text-[#00FF9D]">
+                        <span>自然场景已准备好</span>
+                      </div>
+                      <div className="text-[11px] text-[#AAAAAA] truncate mt-0.5 font-mono">
+                        像平常一样聊就好，系统不会打断，也不会现场判分。
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setActiveReviewTarget(null)}
+                    className="text-[#666666] hover:text-[#FFFFFF] text-xs font-mono px-2 py-1 cursor-pointer"
+                    title="隐藏提示"
+                  >
+                    ✕
+                  </button>
+                </div>
+              )}
 
               {messages.length === 0 && !isThinking && (
                 <div className="flex flex-col items-center justify-center h-full text-center py-20 gap-2">
@@ -1217,9 +1435,52 @@ export function PracticeSection() {
                 )
               })}
 
+              {showQuickStartOptions && (
+                <motion.div
+                  initial={{ opacity: 0, y: 8 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  className="mx-auto flex w-full max-w-xl flex-wrap gap-2 pl-1"
+                >
+                  {QUICK_START_OPTIONS.map(option => (
+                    <button
+                      key={option.label}
+                      type="button"
+                      onClick={() => void sendMessage(option.intent)}
+                      disabled={isThinking}
+                      className="rounded-full border border-white/10 bg-surface-card px-3 py-2 text-[11px] text-text-secondary transition-all hover:border-brand-accent/35 hover:text-brand-accent disabled:opacity-50"
+                    >
+                      {option.label}
+                    </button>
+                  ))}
+                </motion.div>
+              )}
+
+              {reviewGrowthNotice && (
+                <ReviewGrowthNotice
+                  evidence={reviewGrowthNotice}
+                  onContinue={() => setReviewGrowthNotice(null)}
+                  onEndSession={() => {
+                    setReviewGrowthNotice(null);
+                    void handleEndSession();
+                  }}
+                  isEndingSession={isEndingSession}
+                />
+              )}
+
               {/* 系统发现彩蛋（独立气泡） */}
               {celebrationBubbles.map((cb) => (
-                <CelebrationBubble key={cb.id} data={cb} />
+                <CelebrationBubble
+                  key={cb.id}
+                  data={cb}
+                  onContinue={() => {
+                    setCelebrationBubbles(previous => previous.filter(item => item.id !== cb.id));
+                  }}
+                  onEndSession={() => {
+                    setCelebrationBubbles(previous => previous.filter(item => item.id !== cb.id));
+                    void handleEndSession();
+                  }}
+                  isEndingSession={isEndingSession}
+                />
               ))}
 
               {isThinking && (
@@ -1239,8 +1500,47 @@ export function PracticeSection() {
             <div className="absolute bottom-0 left-0 right-0 p-4 md:p-6 bg-gradient-to-t from-app-bg via-app-bg to-transparent">
               <div className="max-w-2xl mx-auto">
 
-                {/* Mode indicator + toast / asrError */}
+                {/* Mode indicator + toast / asrError / chatError */}
                 <div className="mb-2 flex flex-col gap-1.5 px-1">
+                  {chatError && (
+                    <motion.div
+                      initial={{ opacity: 0, y: 5 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      className="text-[11px] font-medium text-brand-error flex items-center justify-between gap-2 bg-brand-error/10 border border-brand-error/20 px-3.5 py-2.5 rounded-xl mb-1 pointer-events-auto"
+                    >
+                      <span className="leading-relaxed">⚠️ {chatError.message}</span>
+                      <div className="flex items-center gap-2 shrink-0">
+                        {chatError.canRetry && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const inputToRetry = chatError.lastInput;
+                              setChatError(null);
+                              if (inputToRetry === '[START_SESSION]') {
+                                handleStartNewSession();
+                              } else if (inputToRetry === '[INIT_FREE_CONVERSATION]') {
+                                greetingStartedSessionRef.current = null;
+                                setGreetingRetryNonce(previous => previous + 1);
+                              } else if (inputToRetry) {
+                                setInput(inputToRetry);
+                              }
+                            }}
+                            className="px-2 py-0.5 bg-brand-error/20 hover:bg-brand-error/30 text-white rounded text-[10px] font-bold cursor-pointer transition-colors"
+                          >
+                            重试
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setChatError(null)}
+                          className="hover:text-white font-mono font-bold cursor-pointer text-text-secondary/70 text-[10px]"
+                        >
+                          [✕]
+                        </button>
+                      </div>
+                    </motion.div>
+                  )}
+
                   {asrError && (
                     <motion.div
                       initial={{ opacity: 0, y: 5 }}
@@ -1357,6 +1657,103 @@ export function PracticeSection() {
       </div>
 
       <audio ref={audioRef} className="hidden" preload="auto" />
+
+      {/* C2: inferred learning mode stays visible and can be changed at any time. */}
+      <AnimatePresence>
+        {isContractEditorOpen && contractDraft && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            onClick={() => setIsContractEditorOpen(false)}
+            role="presentation"
+            className="absolute inset-0 z-40 flex items-center justify-center overflow-y-auto bg-black/70 p-5 backdrop-blur-sm"
+          >
+            <motion.div
+              initial={{ opacity: 0, scale: 0.96, y: 12 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.96, y: 12 }}
+              onClick={event => event.stopPropagation()}
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="learning-contract-title"
+              className="my-auto w-full max-w-md rounded-3xl border border-divider bg-surface-card p-6 text-left shadow-2xl"
+            >
+              <div id="learning-contract-title" className="mb-1 text-lg font-display text-text-primary">调整本轮学习方式</div>
+              <p className="mb-6 text-xs leading-relaxed text-text-secondary">
+                这是 AI 根据你刚才的话做出的建议。你随时可以改，下一句话起生效。
+              </p>
+
+              <div className="space-y-5">
+                <div>
+                  <div className="mb-2 text-[10px] font-mono uppercase tracking-[0.16em] text-text-secondary">想用英语做什么</div>
+                  <div className="flex flex-wrap gap-2">
+                    {LEARNING_GOALS.map(goal => (
+                      <button
+                        key={goal}
+                        type="button"
+                        onClick={() => setContractDraft({ ...contractDraft, goal })}
+                        className={`rounded-full border px-3 py-2 text-[11px] transition-colors ${contractDraft.goal === goal ? 'border-brand-accent/50 bg-brand-accent/15 text-brand-accent' : 'border-white/10 text-text-secondary hover:border-white/20'}`}
+                      >
+                        {LEARNING_GOAL_LABELS[goal]}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <div className="mb-2 text-[10px] font-mono uppercase tracking-[0.16em] text-text-secondary">需要多少语言辅助</div>
+                  <div className="flex flex-wrap gap-2">
+                    {LEARNING_SUPPORT_LEVELS.map(support => (
+                      <button
+                        key={support}
+                        type="button"
+                        onClick={() => setContractDraft({ ...contractDraft, support })}
+                        className={`rounded-full border px-3 py-2 text-[11px] transition-colors ${contractDraft.support === support ? 'border-brand-accent/50 bg-brand-accent/15 text-brand-accent' : 'border-white/10 text-text-secondary hover:border-white/20'}`}
+                      >
+                        {LEARNING_SUPPORT_LABELS[support]}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <div className="mb-2 text-[10px] font-mono uppercase tracking-[0.16em] text-text-secondary">对话节奏</div>
+                  <div className="flex flex-wrap gap-2">
+                    {LEARNING_PACES.map(pace => (
+                      <button
+                        key={pace}
+                        type="button"
+                        onClick={() => setContractDraft({ ...contractDraft, pace })}
+                        className={`rounded-full border px-3 py-2 text-[11px] transition-colors ${contractDraft.pace === pace ? 'border-brand-accent/50 bg-brand-accent/15 text-brand-accent' : 'border-white/10 text-text-secondary hover:border-white/20'}`}
+                      >
+                        {LEARNING_PACE_LABELS[pace]}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              <div className="mt-7 flex gap-3">
+                <button
+                  type="button"
+                  onClick={() => setIsContractEditorOpen(false)}
+                  className="flex-1 rounded-2xl border border-divider px-4 py-3 text-xs font-medium text-text-secondary transition-colors hover:text-text-primary"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  onClick={saveContractDraft}
+                  className="flex-1 rounded-2xl bg-brand-accent px-4 py-3 text-xs font-bold text-black transition-transform hover:scale-[1.01]"
+                >
+                  保存并继续
+                </button>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* End Session Confirmation Modal */}
       <AnimatePresence>

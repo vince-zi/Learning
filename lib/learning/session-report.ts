@@ -3,8 +3,14 @@
 // 事实来自本轮消息与 error_records；叙述可以由模型润色，但不能替代事实。
 // ============================================================
 
-export type SessionReportEvidenceStatus = 'needs_review' | 'resolved' | 'independent'
-export type SessionReportMasteryStatus = 'not_tested' | 'needs_review' | 'partial' | 'resolved' | 'independent'
+import {
+  parseReviewGrowthEvidence,
+  type ReviewEvidenceKind,
+  type ReviewGrowthStage,
+} from '@/lib/review/growth-evidence'
+
+export type SessionReportEvidenceStatus = 'needs_review' | 'resolved' | 'independent' | 'transferred'
+export type SessionReportMasteryStatus = 'not_tested' | 'needs_review' | 'partial' | 'resolved' | 'independent' | 'transferred'
 export type SessionReportNextActionKind = 'review' | 'transfer' | 'continue'
 
 export interface SessionReportMessageInput {
@@ -22,6 +28,8 @@ export interface SessionReportErrorInput {
   error_type?: string | null
   error_pattern?: string | null
   noted_by_user?: boolean | null
+  resolved_in_session?: boolean | null
+  review_evidence?: unknown
   created_at?: string | null
 }
 
@@ -32,6 +40,7 @@ export interface SessionReportStats {
   errorsDetected: number
   resolvedIssues: number
   independentUses: number
+  transferUses: number
 }
 
 export interface SessionReportEvidence {
@@ -42,6 +51,9 @@ export interface SessionReportEvidence {
   corrected: string | null
   status: SessionReportEvidenceStatus
   independentUse: string | null
+  evidenceKind: ReviewEvidenceKind | null
+  growthStage: ReviewGrowthStage | null
+  masteryLevel: number | null
   createdAt: string | null
 }
 
@@ -160,7 +172,14 @@ function findIndependentUse(
   return null
 }
 
-function getEvidenceStatus(error: SessionReportErrorInput, independentUse: string | null): SessionReportEvidenceStatus {
+function getEvidenceStatus(
+  error: SessionReportErrorInput,
+  independentUse: string | null,
+  growthStage: ReviewGrowthStage | null,
+): SessionReportEvidenceStatus {
+  if (growthStage === 'transferred') return 'transferred'
+  if (growthStage === 'independent' || growthStage === 'transfer_ready') return 'independent'
+  if (error.resolved_in_session === true) return 'resolved'
   if (independentUse) return 'independent'
   if (error.noted_by_user === true) return 'resolved'
   return 'needs_review'
@@ -178,6 +197,13 @@ function buildNextAction(evidence: SessionReportEvidence[], mastery: SessionRepo
   }
 
   if (evidence.length > 0) {
+    if (evidence.every(item => item.status === 'transferred')) {
+      return {
+        kind: 'continue',
+        title: '继续自由表达',
+        detail: '本轮已经获得新场景迁移证据。AI 会根据之后的真实表达再决定是否需要巩固，你也可以随时改聊别的话题。',
+      }
+    }
     return {
       kind: 'transfer',
       title: '换一个场景再用一次',
@@ -204,14 +230,23 @@ function buildMastery(evidence: SessionReportEvidence[]): SessionReportMastery {
   }
 
   const independentCount = evidence.filter(item => item.status === 'independent').length
+  const transferredCount = evidence.filter(item => item.status === 'transferred').length
   const resolvedCount = evidence.filter(item => item.status === 'resolved').length
   const pendingCount = evidence.filter(item => item.status === 'needs_review').length
 
-  if (independentCount === evidence.length) {
+  if (transferredCount === evidence.length) {
+    return {
+      status: 'transferred',
+      label: '已有新场景迁移证据',
+      detail: `本轮有 ${transferredCount} 条表达在无提示的新场景中自然出现。`,
+    }
+  }
+
+  if (independentCount + transferredCount === evidence.length) {
     return {
       status: 'independent',
-      label: '已有独立复用证据',
-      detail: `本轮有 ${independentCount} 条表达在后续消息中再次准确出现。`,
+      label: '已有独立表达证据',
+      detail: `本轮有 ${independentCount + transferredCount} 条表达在没有纠错提示时自然出现。`,
     }
   }
 
@@ -234,7 +269,7 @@ function buildMastery(evidence: SessionReportEvidence[]): SessionReportMastery {
   return {
     status: 'partial',
     label: '部分处理，仍有内容待复习',
-    detail: `已有 ${independentCount + resolvedCount} 条记录被处理，另有 ${pendingCount} 条仍待复习。`,
+    detail: `已有 ${independentCount + transferredCount + resolvedCount} 条记录被处理，另有 ${pendingCount} 条仍待复习。`,
   }
 }
 
@@ -259,15 +294,19 @@ export function buildSessionReportFacts(input: {
       const original = text(error.original_text)
       const corrected = text(error.corrected_text) || null
       if (!original) return null
-      const independentUse = findIndependentUse(error, input.messages)
+      const reviewEvidence = parseReviewGrowthEvidence(error.review_evidence)
+      const independentUse = reviewEvidence?.observedText || findIndependentUse(error, input.messages)
       return {
         id: text(error.id) || `session-error-${index + 1}`,
         errorType: text(error.error_type) || text(error.error_pattern) || 'expression-chinglish',
         errorLabel: getSessionReportErrorLabel(error.error_type || error.error_pattern),
         original,
         corrected,
-        status: getEvidenceStatus(error, independentUse),
+        status: getEvidenceStatus(error, independentUse, reviewEvidence?.stage || null),
         independentUse,
+        evidenceKind: reviewEvidence?.kind || null,
+        growthStage: reviewEvidence?.stage || null,
+        masteryLevel: reviewEvidence?.masteryLevel ?? null,
         createdAt: text(error.created_at) || null,
       } satisfies SessionReportEvidence
     })
@@ -302,6 +341,7 @@ export function buildSessionReportFacts(input: {
     errorsDetected: evidence.length,
     resolvedIssues: evidence.filter(item => item.status !== 'needs_review').length,
     independentUses: evidence.filter(item => item.status === 'independent').length,
+    transferUses: evidence.filter(item => item.status === 'transferred').length,
   }
 
   return {
@@ -329,7 +369,13 @@ export function getFallbackNarrative(facts: SessionReportFacts): SessionReportNa
   const comparison = issue.corrected
     ? `你写了“${issue.original}”，系统记录的修正是“${issue.corrected}”。`
     : `本轮记录到“${issue.original}”，但没有保存明确的修正句。`
-  const statusTag = evidence?.status === 'independent' ? '独立复用' : evidence?.status === 'resolved' ? '已处理' : '待温习'
+  const statusTag = evidence?.status === 'transferred'
+    ? '新场景迁移'
+    : evidence?.status === 'independent'
+      ? '独立表达'
+      : evidence?.status === 'resolved'
+        ? '正在内化'
+        : '待温习'
 
   return {
     title: `本轮聚焦：${issue.errorLabel}`,
@@ -374,4 +420,3 @@ export function createSessionReport(input: {
     narrative: input.narrative || getFallbackNarrative(input.facts),
   }
 }
-

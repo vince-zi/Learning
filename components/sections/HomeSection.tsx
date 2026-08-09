@@ -672,7 +672,7 @@ export function HomeSection({ onStartChat }: { onStartChat: () => void }) {
                 <div className="text-[10px] md:text-xs font-mono uppercase tracking-widest text-brand-accent/60 mb-1">使用之后 / INTUITIVE</div>
                 <h3 className="text-sm sm:text-sm md:text-base font-medium text-text-primary mb-1">英语在大脑中内化，脱口即可表达</h3>
                 <p className="text-xs md:text-xs lg:text-sm text-text-secondary/80 leading-relaxed font-light">
-                  AI 引导在错误场景中自我纠偏，形成肌肉记忆。无需二次语法校验，说英语就像说话一样自然。
+                  AI 先理解你想表达什么，再用自然重述提供正确语言模型。无需反复检查规则，说英语就像说话一样自然。
                 </p>
               </motion.div>
             </div>
@@ -727,7 +727,7 @@ export function HomeSection({ onStartChat }: { onStartChat: () => void }) {
                 title="纠错只抓关键点"
                 conceptColor="#00FF9D"
               >
-                只挑选影响交流的语法盲区或中式语病，提供地道的原地改写建议。<span>拒绝枯燥公式与教条，让反馈更具针对性。</span>
+                先保护开口的信心，再只关注真正影响交流的表达差异。<span>忽略大小写、空格和标点噪音，让反馈更准确、更克制。</span>
               </SpotlightCard>
             </motion.div>
 
@@ -740,10 +740,10 @@ export function HomeSection({ onStartChat }: { onStartChat: () => void }) {
               <SpotlightCard
                 number="03 / REVIEW"
                 emoji="🔄"
-                title="错题本两步强化"
+                title="表达足迹自然内化"
                 conceptColor="#FFFFFF"
               >
-                先把偏差句改写正确，再在系统随机生成的全新场景中进行二次输出测试。<span>彻底打通遗忘曲线，内化语法。</span>
+                值得继续内化的表达会进入足迹，并在后续真实对话里自然再遇见。<span>不是反复看错误，而是在新场景中逐渐形成直觉。</span>
               </SpotlightCard>
             </motion.div>
 
@@ -786,7 +786,7 @@ export function HomeSection({ onStartChat }: { onStartChat: () => void }) {
             让用户最终忘记自己正在学英语。
           </h2>
           <p className="text-sm md:text-base lg:text-base text-text-secondary leading-relaxed font-light max-w-2xl mx-auto">
-            最好的学习方式，是像呼吸一样无感。在“练习对话 → 智能捕获误区 → 场景温习强化”的螺旋上升闭环中，我们不希望你背负沉重的焦虑，而是让你在交流心流中，最终忘记“学习”本身。
+            最好的学习方式，是像呼吸一样无感。在“自然对话 → 捕捉成长点 → 真实场景再遇见”的螺旋上升闭环中，我们不希望你背负沉重的焦虑，而是让你在交流心流中，最终忘记“学习”本身。
           </p>
         </motion.div>
 

@@ -11,6 +11,10 @@ import { getRequestUserId, requireSessionOwner } from '@/lib/server/session-auth
 import { VALID_KNOWLEDGE_NODE_IDS } from '@/lib/learning/english-star-map'
 import { buildAssessmentProfile } from '@/lib/learning/assessment-profile'
 import {
+  parseReviewGrowthEvidence,
+  type ReviewGrowthEvidence,
+} from '@/lib/review/growth-evidence'
+import {
   buildSessionReportFacts,
   createSessionReport,
   getFallbackNarrative,
@@ -186,7 +190,7 @@ export async function POST(request: Request) {
     const [messagesRes, photosRes, profileRes, allErrorsRes, sessionErrorsRes] = await Promise.all([
       supabase
         .from('messages')
-        .select('id,role,content,created_at')
+        .select('id,role,content,created_at,metadata')
         .eq('session_id', sessionId)
         .order('created_at', { ascending: true }),
       supabase
@@ -223,6 +227,39 @@ export async function POST(request: Request) {
     const currentProfile = profileRes.data
     const allErrors = allErrorsRes.data || []
     const sessionErrors = sessionErrorsRes.data || []
+    const replayEvidence = messages
+      .map((message: any) => parseReviewGrowthEvidence(message.metadata?.reviewEvidence))
+      .filter((value): value is ReviewGrowthEvidence => value !== null)
+    const replayEvidenceByTargetId = new Map(replayEvidence.map(item => [item.targetId, item]))
+    const completedReplayTargetIds = Array.from(new Set(
+      [
+        ...messages
+          .map((message: any) => message.metadata?.resolvedReviewTargetId)
+          .filter((value: unknown): value is string => typeof value === 'string' && value.length > 0),
+        ...replayEvidence.map(item => item.targetId),
+      ],
+    ))
+    let completedReplayErrors: any[] = []
+    if (isEnglish && completedReplayTargetIds.length > 0) {
+      const completedReplayRes = await supabase
+        .from('error_records')
+        .select('id,user_id,session_id,original_text,corrected_text,error_type,error_pattern,noted_by_user,created_at')
+        .eq('user_id', effectiveUserId)
+        .in('id', completedReplayTargetIds)
+      if (completedReplayRes.error) {
+        throw new Error(`Failed to load completed replay evidence: ${completedReplayRes.error.message}`)
+      }
+      completedReplayErrors = (completedReplayRes.data || []).map((error: any) => ({
+        ...error,
+        resolved_in_session: true,
+        review_evidence: replayEvidenceByTargetId.get(error.id) || null,
+      }))
+    }
+
+    const reportErrorMap = new Map<string, any>()
+    sessionErrors.forEach((error: any) => reportErrorMap.set(error.id, error))
+    completedReplayErrors.forEach((error: any) => reportErrorMap.set(error.id, error))
+    const reportErrors = Array.from(reportErrorMap.values())
     const beforePhotoUrl = photos.find((photo: any) => photo.upload_order === 1)?.image_url || photos[0]?.image_url
     const afterPhotoUrl = photos.find((photo: any) => photo.upload_order === 2)?.image_url
 
@@ -232,9 +269,11 @@ export async function POST(request: Request) {
     if (isEnglish) {
       const userMessages = messages.filter((message: any) => message.role === 'user' && message.content !== '[INIT_FREE_CONVERSATION]')
       const totalUserCharCount = userMessages.reduce((sum: number, message: any) => sum + String(message.content || '').length, 0)
-      const facts = buildSessionReportFacts({ messages, errors: sessionErrors })
+      const facts = buildSessionReportFacts({ messages, errors: reportErrors })
 
-      if (facts.stats.userTurns < 1 || totalUserCharCount < 8) {
+      // A deterministically completed replay is valid learning evidence even when
+      // the target itself is a short word (for example, "cat").
+      if ((facts.stats.userTurns < 1 || totalUserCharCount < 8) && completedReplayErrors.length === 0) {
         return NextResponse.json({
           success: false,
           tooShort: true,

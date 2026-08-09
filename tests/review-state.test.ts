@@ -6,6 +6,14 @@ import {
   nextReviewIntervalDays,
   reviewCheckpointToStage,
 } from '../lib/review/state'
+import {
+  buildNaturalReplayPrompt,
+  getReplayContextMarker,
+  getReviewGrowthStage,
+  parseReviewGrowthEvidence,
+  planSuccessfulReplay,
+} from '../lib/review/growth-evidence'
+import { evaluateReplayTarget } from '../lib/review/replay-evaluator'
 
 const now = new Date('2026-08-04T00:00:00.000Z')
 
@@ -38,11 +46,98 @@ describe('review checkpoint state machine', () => {
     expect(reviewCheckpointToStage('mastered')).toBe(2)
   })
 
+  it('does not display a legacy noted record with explicit L0 as mastered', () => {
+    expect(getReviewCheckpoint({ noted_by_user: true, mastery_level: 0 }, now)).toBe('correction')
+  })
+
   it('maps mastery levels to the promised intervals', () => {
     expect(nextReviewIntervalDays(1)).toBe(1)
     expect(nextReviewIntervalDays(2)).toBe(3)
     expect(nextReviewIntervalDays(3)).toBe(7)
     expect(checkpointAfterSuccessfulReview(1)).toBe('scheduled')
     expect(checkpointAfterSuccessfulReview(3)).toBe('mastered')
+  })
+})
+
+describe('review growth evidence state machine', () => {
+  const target = {
+    originalText: 'I would like add cheese.',
+    correctedText: 'I would like to add cheese.',
+  }
+  const evaluation = evaluateReplayTarget('I would like to add cheese.', target)
+
+  it('records independent use before making any transfer claim', () => {
+    const plan = planSuccessfulReplay({
+      targetId: 'review-1',
+      currentMastery: 0,
+      observedText: 'I would like to add cheese.',
+      evaluation,
+      context: 'A friend is choosing toppings for lunch.',
+      usedContexts: [],
+      recordedAt: '2026-08-09T10:00:00.000Z',
+    })
+
+    expect(plan.accepted).toBe(true)
+    expect(plan.reason).toBe('independent_use')
+    expect(plan.newMastery).toBe(1)
+    expect(plan.evidence?.stage).toBe('independent')
+    expect(plan.isFullyMastered).toBe(false)
+  })
+
+  it('requires a genuinely different context for final transfer evidence', () => {
+    const previousContext = 'A friend is choosing toppings for lunch.'
+    const repeated = planSuccessfulReplay({
+      targetId: 'review-1',
+      currentMastery: 2,
+      observedText: 'I would like to add cheese.',
+      evaluation,
+      context: previousContext,
+      usedContexts: [getReplayContextMarker(previousContext)],
+    })
+
+    expect(repeated.accepted).toBe(false)
+    expect(repeated.reason).toBe('context_not_novel')
+    expect(repeated.evidence).toBeNull()
+
+    const transferred = planSuccessfulReplay({
+      targetId: 'review-1',
+      currentMastery: 2,
+      observedText: 'I would like to add one checked bag.',
+      evaluation: evaluateReplayTarget('I would like to add one checked bag.', {
+        originalText: 'I would like add one checked bag.',
+        correctedText: 'I would like to add one checked bag.',
+      }),
+      context: 'At an airport counter, a traveler changes a booking.',
+      usedContexts: [getReplayContextMarker(previousContext)],
+    })
+
+    expect(transferred.accepted).toBe(true)
+    expect(transferred.reason).toBe('transfer_use')
+    expect(transferred.newMastery).toBe(3)
+    expect(transferred.evidence?.stage).toBe('transferred')
+  })
+
+  it('does not let a stale completion boolean override an explicit lower mastery level', () => {
+    expect(getReviewGrowthStage({ noted_by_user: true, mastery_level: 0 })).toBe('internalizing')
+    expect(getReviewGrowthStage({ mastery_level: 2 })).toBe('transfer_ready')
+    expect(getReviewGrowthStage({ mastery_level: 3 })).toBe('transferred')
+  })
+
+  it('keeps the model prompt compact and free of mastery tags', () => {
+    const prompt = buildNaturalReplayPrompt({
+      category: '介词搭配',
+      originalText: target.originalText,
+      correctedText: target.correctedText,
+      phase: 'opening',
+    })
+
+    expect(prompt).not.toContain('[RESOLVED')
+    expect(prompt).not.toContain('[MASTERED')
+    expect(prompt).toContain('Ask no more than one question')
+    expect(prompt.length).toBeLessThan(1200)
+  })
+
+  it('rejects malformed evidence metadata', () => {
+    expect(parseReviewGrowthEvidence({ version: 1, kind: 'guess', targetId: 'review-1' })).toBeNull()
   })
 })

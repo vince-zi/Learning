@@ -5,12 +5,26 @@
 // ============================================================
 
 import type { AIProvider } from './provider-interface'
+import { AIProviderError } from './provider-interface'
 import { deepseekAdapter } from './deepseek-adapter'
 import { anthropicAdapter } from './anthropic-adapter'
 import { openaiAdapter } from './openai-adapter'
 import { mockAdapter } from './mock-adapter'
 
 export type ProviderType = 'deepseek' | 'anthropic' | 'openai' | 'mock'
+
+function isMockExplicitlyEnabled(): boolean {
+  return process.env.ALLOW_MOCK_AI === 'true'
+}
+
+function noProviderConfiguredError(): AIProviderError {
+  return new AIProviderError(
+    'No real AI provider is configured. Set DEEPSEEK_API_KEY, ANTHROPIC_API_KEY, or OPENAI_API_KEY.',
+    'configuration',
+    503,
+    false,
+  )
+}
 
 /**
  * 获取当前配置的 AI Provider
@@ -31,8 +45,12 @@ export function getAIProvider(): AIProvider {
     return openaiAdapter
   }
 
-  console.warn('[AI] No AI provider configured. Falling back to Mock Provider for testing logic.')
-  return mockAdapter
+  if (isMockExplicitlyEnabled()) {
+    console.warn('[AI] ALLOW_MOCK_AI=true; using the Mock Provider for explicit local testing.')
+    return mockAdapter
+  }
+
+  throw noProviderConfiguredError()
 }
 
 /**
@@ -47,6 +65,7 @@ export function getProviderByType(type: ProviderType): AIProvider {
     case 'openai':
       return openaiAdapter
     case 'mock':
+      if (!isMockExplicitlyEnabled()) throw noProviderConfiguredError()
       return mockAdapter
   }
 }
@@ -59,16 +78,28 @@ export function getAvailableProviders(): ProviderType[] {
   if (process.env.DEEPSEEK_API_KEY) providers.push('deepseek')
   if (process.env.ANTHROPIC_API_KEY) providers.push('anthropic')
   if (process.env.OPENAI_API_KEY) providers.push('openai')
-  if (providers.length === 0) providers.push('mock')
+  if (isMockExplicitlyEnabled()) providers.push('mock')
   return providers
 }
 
 // 单例：延迟初始化
 let _cachedProvider: AIProvider | null = null
+let _cachedSignature = ''
+
+function getProviderConfigSignature(): string {
+  return [
+    Boolean(process.env.DEEPSEEK_API_KEY),
+    Boolean(process.env.ANTHROPIC_API_KEY),
+    Boolean(process.env.OPENAI_API_KEY),
+    isMockExplicitlyEnabled(),
+  ].join(':')
+}
 
 export function getCachedProvider(): AIProvider {
-  if (!_cachedProvider) {
+  const signature = getProviderConfigSignature()
+  if (!_cachedProvider || signature !== _cachedSignature) {
     _cachedProvider = getAIProvider()
+    _cachedSignature = signature
   }
   return _cachedProvider
 }

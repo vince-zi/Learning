@@ -62,6 +62,72 @@ describe('session settlement report facts', () => {
     expect(getFallbackNarrative(facts).summary).toContain('暂不对')
   })
 
+  it('includes a replay target completed in this session as resolved evidence', () => {
+    const facts = buildSessionReportFacts({
+      messages: [
+        { role: 'user', content: 'I would like to add cheese.', created_at: '2026-08-09T09:00:00.000Z' },
+        { role: 'assistant', content: 'That sounds great.', created_at: '2026-08-09T09:00:05.000Z' },
+      ],
+      errors: [
+        {
+          id: 'older-review-target',
+          original_text: 'I would like add cheese.',
+          corrected_text: 'I would like to add cheese.',
+          error_type: 'grammar-preposition',
+          noted_by_user: false,
+          resolved_in_session: true,
+          created_at: '2026-08-01T09:00:00.000Z',
+        },
+      ],
+    })
+
+    expect(facts.evidence).toHaveLength(1)
+    expect(facts.evidence[0].id).toBe('older-review-target')
+    expect(facts.evidence[0].status).toBe('resolved')
+    expect(facts.stats.resolvedIssues).toBe(1)
+  })
+
+  it('distinguishes new-context transfer evidence from a generic resolved flag', () => {
+    const facts = buildSessionReportFacts({
+      messages: [
+        { role: 'user', content: 'I would like to add one checked bag.', created_at: '2026-08-09T10:00:00.000Z' },
+        { role: 'assistant', content: 'Of course. How heavy is it?', created_at: '2026-08-09T10:00:05.000Z' },
+      ],
+      errors: [
+        {
+          id: 'transfer-target',
+          original_text: 'I would like add cheese.',
+          corrected_text: 'I would like to add cheese.',
+          error_type: 'grammar-preposition',
+          resolved_in_session: true,
+          review_evidence: {
+            version: 1,
+            targetId: 'transfer-target',
+            kind: 'transfer_use',
+            stage: 'transferred',
+            previousMastery: 2,
+            masteryLevel: 3,
+            observedText: 'I would like to add one checked bag.',
+            referenceText: 'I would like to add one checked bag.',
+            score: 1,
+            recordedAt: '2026-08-09T10:00:00.000Z',
+            title: '这次迁移已经有证据了',
+            detail: '在新的机场场景中自然用出。',
+            nextAction: '继续自由聊天。',
+          },
+          created_at: '2026-08-01T09:00:00.000Z',
+        },
+      ],
+    })
+
+    expect(facts.evidence[0].status).toBe('transferred')
+    expect(facts.evidence[0].independentUse).toBe('I would like to add one checked bag.')
+    expect(facts.stats.transferUses).toBe(1)
+    expect(facts.stats.independentUses).toBe(0)
+    expect(facts.mastery.status).toBe('transferred')
+    expect(facts.nextAction.kind).toBe('continue')
+  })
+
   it('rejects incomplete model narratives so the deterministic fallback remains the source of truth', () => {
     expect(parseSessionReportNarrative({ title: '标题', summary: '摘要', insight: '感悟', tags: [] })).toBeNull()
     expect(parseSessionReportNarrative({

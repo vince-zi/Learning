@@ -9,7 +9,7 @@
 // ============================================================
 
 import { motion } from 'framer-motion'
-import { Sparkles, Lightbulb } from 'lucide-react'
+import { ArrowRight, Sparkles, Lightbulb } from 'lucide-react'
 
 const ERROR_TYPE_NAMES: Record<string, string> = {
   'grammar-tense': '时态',
@@ -31,6 +31,13 @@ export interface CelebrationData {
   value?: string
 }
 
+interface CelebrationBubbleProps {
+  data: CelebrationData
+  onContinue?: () => void
+  onEndSession?: () => void
+  isEndingSession?: boolean
+}
+
 function progressText(data: CelebrationData): string {
   const example = data.examples?.[0] || ''
   const typeName = (data.errorType && ERROR_TYPE_NAMES[data.errorType]) || ''
@@ -42,9 +49,16 @@ function memoryText(data: CelebrationData): string {
   return data.value ? `对了，你上次说起过「${data.value}」——想起来了！` : ''
 }
 
-export function CelebrationBubble({ data }: { data: CelebrationData }) {
+export function CelebrationBubble({
+  data,
+  onContinue,
+  onEndSession,
+  isEndingSession = false,
+}: CelebrationBubbleProps) {
   const text = data.type === 'progress' ? progressText(data) : memoryText(data)
   if (!text) return null
+
+  const showSessionActions = data.type === 'progress' && onContinue && onEndSession
 
   return (
     <motion.div
@@ -59,11 +73,31 @@ export function CelebrationBubble({ data }: { data: CelebrationData }) {
           ) : (
             <Lightbulb className="w-4 h-4 text-[#C9A15D] shrink-0 mt-0.5" />
           )}
-          <div>
+          <div className="min-w-0 flex-1">
             <p className="text-[10px] font-mono tracking-widest text-[#C9A15D]/80 uppercase mb-1">
               {data.type === 'progress' ? '系统发现 ✨' : '记起来了'}
             </p>
             <p className="text-[13px] leading-relaxed text-text-primary">{text}</p>
+            {showSessionActions ? (
+              <div className="mt-3 flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={onContinue}
+                  className="rounded-full border border-white/10 px-3 py-1.5 text-[11px] font-medium text-text-secondary transition-colors hover:border-[#C9A15D]/40 hover:text-[#C9A15D]"
+                >
+                  继续聊天
+                </button>
+                <button
+                  type="button"
+                  onClick={onEndSession}
+                  disabled={isEndingSession}
+                  className="flex items-center gap-1 rounded-full bg-[#C9A15D] px-3 py-1.5 text-[11px] font-semibold text-black transition-transform hover:scale-[1.02] disabled:cursor-wait disabled:opacity-60"
+                >
+                  {isEndingSession ? '正在生成回顾…' : '结束本轮并查看成长'}
+                  {!isEndingSession ? <ArrowRight className="h-3 w-3" /> : null}
+                </button>
+              </div>
+            ) : null}
           </div>
         </div>
       </div>

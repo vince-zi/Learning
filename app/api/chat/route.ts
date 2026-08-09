@@ -21,10 +21,30 @@ import { v4 as uuidv4 } from 'uuid'
 import { checkQuota, incrementUsage } from '@/lib/quota'
 import { LOCAL_TRANSLATION_CHALLENGES, createReviewChallenge, getReviewChallenge, parseLegacyReviewScenario, toLegacyReviewScenario, findBestMatchingChallenge, pickUnusedChallenge, type ReviewChallenge } from '@/lib/review/challenges'
 import { evaluateReviewAnswer } from '@/lib/review/answer-evaluator'
+import { evaluateReplayTarget } from '@/lib/review/replay-evaluator'
 import { checkpointAfterSuccessfulReview, getReviewCheckpoint, nextReviewIntervalDays } from '@/lib/review/state'
+import {
+  buildNaturalReplayPrompt,
+  getReplayContextFromMessages,
+  planSuccessfulReplay,
+  type ReviewGrowthEvidence,
+  type ReviewProgressPlan,
+} from '@/lib/review/growth-evidence'
 import { getRequestUserId, requireSessionOwner } from '@/lib/server/session-auth'
 import { extractDeterministicMemory, getActiveMemoryKv, mergeMemoryFacts, parseLlmMemoryJson, type LearnerMemoryKv } from '@/lib/server/learner-memory'
 import { recordCompletedReview } from '@/lib/goal/review-bridge'
+import { AIProviderError } from '@/interface/ai/provider-interface'
+import {
+  LEARNING_CONTRACT_OPENING,
+  buildLearningContractPrompt,
+  inferLearningContract,
+  keepOnlyLastQuestion,
+  normalizeLearningContract,
+} from '@/lib/learning/learning-contract'
+import {
+  isEligibleLearningEvidence,
+  selectUsableCorrection,
+} from '@/lib/learning/error-quality'
 
 
 function getWhyExplanation(errorType: string, original: string = ''): string {
@@ -293,6 +313,28 @@ function checkWordSpellingAccuracy(wordsAttempt: string[], wordsCorrect: string[
   return true;
 }
 
+function checkWordOrderAlignment(wordsAttempt: string[], wordsCorrect: string[]): boolean {
+  if (wordsAttempt.length === 0 || wordsCorrect.length === 0) return true;
+  const m = wordsAttempt.length;
+  const n = wordsCorrect.length;
+  const dp: number[][] = Array.from({ length: m + 1 }, () => new Array(n + 1).fill(0));
+  for (let i = 1; i <= m; i++) {
+    for (let j = 1; j <= n; j++) {
+      if (wordsAttempt[i - 1] === wordsCorrect[j - 1]) {
+        dp[i][j] = dp[i - 1][j - 1] + 1;
+      } else {
+        dp[i][j] = Math.max(dp[i - 1][j], dp[i][j - 1]);
+      }
+    }
+  }
+  const lcs = dp[m][n];
+  const lcsRatio = lcs / Math.max(m, n);
+  if (lcsRatio < 0.55) {
+    console.log(`[Word Order Check Failed] Token LCS ratio (${lcsRatio.toFixed(2)}) < 0.55 threshold`);
+  }
+  return lcsRatio >= 0.55;
+}
+
 export async function POST(request: Request) {
   try {
     const body = await request.json()
@@ -313,6 +355,10 @@ export async function POST(request: Request) {
       reviewCorrectedText,
       reviewScenario,
       reviewChallenge,
+      activeReviewTarget: requestedActiveReviewTarget,
+      learningContract: requestedLearningContract,
+      contractBootstrap = false,
+      practiceTurnNumber,
     } = body
 
     const langPref = explanationPreference // null | 'chinese' | 'balanced' | 'english'
@@ -404,13 +450,73 @@ export async function POST(request: Request) {
       processedUserMessage = 'Hi!'
     }
 
-    const englishDiag = isEnglish && !isInitSignal
-      ? diagnoseEnglishResponse(processedUserMessage, sessionHistory)
-      : null
-
     const queryNodeId = sessionData.current_knowledge_node_id || (isEnglish ? 'self-intro' : 'visual-focus')
     const isReviewMode = isEnglish && (sessionTheme === '全局温习' || sessionTheme.startsWith('温习: '))
     const isPracticeMode = isEnglish && (sessionTheme === '全局针对训练' || sessionTheme.startsWith('针对训练: '))
+    const isReviewReplaySession = isEnglish && sessionTheme.startsWith('Review Replay:')
+    const normalizedRequestedContract = normalizeLearningContract(requestedLearningContract)
+    const effectiveLearningContract = isEnglish && contractBootstrap
+      ? inferLearningContract(processedUserMessage)
+      : normalizedRequestedContract
+    const normalizedPracticeTurn = Number.isInteger(practiceTurnNumber)
+      ? Math.max(0, Number(practiceTurnNumber))
+      : 0
+    const isConfidenceWindow = Boolean(
+      isEnglish &&
+      effectiveLearningContract &&
+      !contractBootstrap &&
+      !isReviewMode &&
+      !isReviewReplaySession &&
+      !requestedActiveReviewTarget &&
+      normalizedPracticeTurn >= 1 &&
+      normalizedPracticeTurn <= 3
+    )
+    const suppressExplicitCorrections = Boolean(
+      contractBootstrap ||
+      isConfidenceWindow ||
+      (requestedActiveReviewTarget && !isReviewMode)
+    )
+
+    const englishDiag = isEnglish && !isInitSignal && !contractBootstrap
+      ? diagnoseEnglishResponse(processedUserMessage, sessionHistory)
+      : null
+
+    // A3 + D1: a new free conversation opens with one stable, bilingual invitation.
+    // Review replay and legacy assessment sessions keep their dedicated openings.
+    if (
+      isInitSignal &&
+      isEnglish &&
+      !activeIsAssessment &&
+      !isReviewMode &&
+      !isReviewReplaySession &&
+      !requestedActiveReviewTarget
+    ) {
+      const alreadyStored = (historyMessages || []).some((message: any) => (
+        message.role === 'assistant' && message.content === LEARNING_CONTRACT_OPENING
+      ))
+      if (!alreadyStored) {
+        const { error: openingInsertError } = await supabase.from('messages').insert({
+          session_id: sessionId,
+          role: 'assistant',
+          message_type: 'question',
+          content: LEARNING_CONTRACT_OPENING,
+          round_number: 1,
+          metadata: { learningContractOpening: true },
+        })
+        if (openingInsertError) throw openingInsertError
+      }
+
+      return NextResponse.json({
+        success: true,
+        contractBootstrapRequired: true,
+        detectedError: null,
+        message: {
+          content: LEARNING_CONTRACT_OPENING,
+          role: 'assistant',
+          type: 'question',
+        },
+      })
+    }
 
     // --- 0. 每日额度检查（温习模式为本地评测，不调用 LLM，跳过额度检查）---
     if (!isReviewMode) {
@@ -437,6 +543,14 @@ export async function POST(request: Request) {
     let globalNodeErrors: any[] = []
     let globalNodeDiscoveries: any[] = []
     let lastSessionTopicHint = ''
+    let activeReviewTarget: {
+      id: string
+      originalText: string
+      correctedText: string
+      category: string
+    } | null = null
+    let replayProgressPlan: ReviewProgressPlan | null = null
+    let reviewGrowthEvidence: ReviewGrowthEvidence | null = null
 
     if (isEnglish && !isAssessment) {
       showChooseLangHint = !explanationPreference && !continueChatting && (isReviewMode || isPracticeMode)
@@ -635,12 +749,93 @@ export async function POST(request: Request) {
       }
     }
 
+    if (isEnglish && !isReviewMode && requestedActiveReviewTarget) {
+      const requestedTargetId = typeof requestedActiveReviewTarget.id === 'string'
+        ? requestedActiveReviewTarget.id.trim()
+        : ''
+      if (!requestedTargetId) {
+        return NextResponse.json({ error: 'review_target_id_required' }, { status: 400 })
+      }
+
+      const targetResult = await selectErrorRecordById(supabase, requestedTargetId, effectiveUserId)
+      if (targetResult.error) {
+        throw new Error(`Failed to load review target: ${targetResult.error.message}`)
+      }
+      if (!targetResult.data) {
+        return NextResponse.json({ error: 'review_target_not_found' }, { status: 404 })
+      }
+
+      targetErrorToReview = targetResult.data
+      targetErrorTypeFriendly = getFriendlyErrorName(targetErrorToReview.error_type)
+      activeReviewTarget = {
+        id: targetErrorToReview.id,
+        originalText: targetErrorToReview.original_text,
+        correctedText: targetErrorToReview.corrected_text || targetErrorToReview.original_text,
+        category: targetErrorTypeFriendly || '地道表达',
+      }
+      globalNodeErrors = [
+        targetErrorToReview,
+        ...globalNodeErrors.filter(error => error.id !== targetErrorToReview.id),
+      ]
+
+      if (targetErrorToReview.review_goal_sync_pending === true) {
+        await syncPendingReviewGoal(supabase, targetErrorToReview, effectiveUserId)
+      }
+    }
+
     // --- 1.7 整合长期记忆到 prompt 上下文 (Merge activeMemoryKv into userContextPrompt) ---
     if (isEnglish && Object.keys(activeMemoryKv).length > 0) {
       const memoryString = Object.entries(activeMemoryKv)
         .map(([k, v]) => `- ${k}: ${typeof v === 'object' ? JSON.stringify(v) : v}`)
         .join('\n')
       userContextPrompt = `[User's Persistent Memory (Core facts/topics mentioned previously)]:\n${memoryString}` + (userContextPrompt ? '\n\n' + userContextPrompt : '')
+    }
+
+    // --- 1.7.5 私有重演上下文：模型负责自然场景，掌握判定始终留在确定性引擎 ---
+    if (isEnglish && activeReviewTarget && activeReviewTarget.originalText && !isInitSignal) {
+      const replayContext = getReplayContextFromMessages(historyMessages || [])
+      let replayOutcome: 'pending' | 'accepted' | 'context_repeat' | 'needs_support' = 'pending'
+
+      if (targetErrorToReview) {
+        const replayEvaluation = evaluateReplayTarget(userMessage, {
+          originalText: targetErrorToReview.original_text,
+          correctedText: targetErrorToReview.corrected_text,
+        })
+
+        if (replayEvaluation.passed) {
+          replayProgressPlan = planSuccessfulReplay({
+            targetId: targetErrorToReview.id,
+            currentMastery: targetErrorToReview.mastery_level,
+            observedText: userMessage,
+            evaluation: replayEvaluation,
+            context: replayContext,
+            usedContexts: targetErrorToReview.used_challenges,
+          })
+          replayOutcome = replayProgressPlan.accepted ? 'accepted' : 'context_repeat'
+        } else {
+          replayOutcome = 'needs_support'
+        }
+
+        console.log('[Deterministic Replay Evidence]', {
+          targetId: targetErrorToReview.id,
+          passed: replayEvaluation.passed,
+          score: replayEvaluation.score,
+          evaluationReason: replayEvaluation.reason,
+          progressAccepted: replayProgressPlan?.accepted || false,
+          progressReason: replayProgressPlan?.reason,
+        })
+      }
+
+      const targetInstruction = buildNaturalReplayPrompt({
+        category: activeReviewTarget.category,
+        originalText: activeReviewTarget.originalText,
+        correctedText: activeReviewTarget.correctedText,
+        recentContexts: targetErrorToReview?.used_challenges,
+        phase: 'ongoing',
+        outcome: replayOutcome,
+      })
+
+      userContextPrompt = targetInstruction + (userContextPrompt ? '\n\n' + userContextPrompt : '')
     }
 
     // --- 1.8 门控专家路由评估 (Agent Router / MoE Gating) ---
@@ -661,7 +856,7 @@ export async function POST(request: Request) {
       const localErrorsCount = englishDiag?.errorsInResponse?.length || 0
       const userWordCount = userMessage.trim().split(/\s+/).filter((w: string) => w.length > 0).length
 
-      if (isGreeting) {
+      if (isGreeting && !(activeReviewTarget && activeReviewTarget.originalText)) {
         expertType = 'greeting'
 
         // 获取开场白话题 — 记忆+等级驱动，而非纯随机
@@ -672,12 +867,18 @@ export async function POST(request: Request) {
           sessionId,
           userContextPrompt,
         }).name
-      } else if (isSimpleChat && localErrorsCount === 0 && userWordCount < 8) {
+      } else if (isSimpleChat && localErrorsCount === 0 && userWordCount < 8 && !(activeReviewTarget && activeReviewTarget.originalText)) {
         expertType = 'lite_chat'
       } else {
         expertType = 'linguistic_coach'
       }
       console.log('[Agent Router dispatch]', { expertType, userMessage, localErrorsCount, userWordCount, determinedLevel })
+    }
+
+    if (contractBootstrap || isConfidenceWindow) {
+      // The learning-contract bootstrap and confidence window need the full coaching
+      // prompt; the lite-chat override would otherwise discard these safeguards.
+      expertType = 'linguistic_coach'
     }
 
     const activeSystemPrompt = (isEnglish ? ENGLISH_SYSTEM_PROMPT : SYSTEM_PROMPT) +
@@ -752,8 +953,7 @@ You must act as a Gentle Guide. Use encouraging, patient, and warm tones. Use in
    - Repeat the correct form naturally in the dialogue body. Do NOT add any inline explanation or Chinese tip in the dialogue text. All explanations must be placed exclusively in the [HINT:] tag at the end.
    - **Syntactic Preservation**: When recasting, **preserve the user's syntactic structure and lexical choices as much as possible**. Do not rewrite the sentence into a different idiom. Simply correct the grammatical errors within the user's chosen structure so they can see how their own sentence pattern is made correct.`
           )
-      }
- else if (isEnglishPref) {
+      } else if (isEnglishPref) {
         // 英语模式：追加硬覆盖 Prompt，不依赖脆弱的 regex 去匹配系统提示文本
         explanationPrefPrompt = `\n\n## LANGUAGE PREFERENCE: ENGLISH IMMERSION (纯英沉浸 — 强制覆盖)
 [本指令优先级最高 — 覆盖之前 ALL 语言相关指令，包括系统提示中的任何中文相关要求]:
@@ -761,20 +961,27 @@ You must act as a Gentle Guide. Use encouraging, patient, and warm tones. Use in
 The user has chosen PURE ENGLISH mode. This is NON-NEGOTIABLE.
 
 ABSOLUTE RULES:
-- You MUST output ZERO Chinese characters in your entire response. Not even one.
+- You MUST output ZERO Chinese characters in your main conversational response body and explanations. Machine metadata tags in square brackets (such as [CORRECTED: ...], [HINT: ...], [SCENARIO: ...], [MEMORY: ...]) are explicitly EXEMPT from the zero-Chinese rule.
 - Explain grammar, corrections, and teaching points in SIMPLE ENGLISH ONLY.
 - If the user seems confused, simplify your English further. Use emoji. Do NOT fall back to Chinese.
 - When correcting errors (Recast), repeat the correct form naturally in English. No Chinese notes. **Always respect and preserve the user's sentence structure (syntactic frame) and vocabulary choices**. Do not rewrite their sentence into a different idiom; simply correct the grammatical errors within their chosen structure.
 - For vocabulary: English definition only. No Chinese translations.
-- IGNORE any instruction in the system prompt that tells you to use Chinese, provide Chinese translations, or add Chinese hints. Those instructions do NOT apply in this mode.
-- If you output even a single Chinese character, you have failed this task.`
+- IGNORE any instruction in the system prompt that tells you to use Chinese, provide Chinese translations, or add Chinese hints for conversational text.
+- If you output even a single Chinese character outside of machine control tags, you have failed this task.`
       }
     }
 
     let finalSystemPrompt = systemPromptForThisRequest + (isEnglish ? ENGLISH_COACHING_OVERLAY : '') + styleInstruction + explanationPrefPrompt
 
+    if (isEnglish && effectiveLearningContract) {
+      finalSystemPrompt += `\n\n${buildLearningContractPrompt(effectiveLearningContract, {
+        bootstrap: Boolean(contractBootstrap),
+        confidenceWindow: isConfidenceWindow,
+      })}`
+    }
+
     // Append CORRECTED tag instruction for all English conversations (more reliable in system prompt)
-    if (isEnglish) {
+    if (isEnglish && !suppressExplicitCorrections) {
       // HINT language is mode-dependent — English mode must produce zero Chinese
       const hintLangInstruction = isEnglishPref
         ? `[HINT: <a one-sentence explanation in SIMPLE ENGLISH of WHY the correction was made. NO Chinese characters. Use everyday words, no grammar jargon.>]`
@@ -784,11 +991,15 @@ ABSOLUTE RULES:
         ? `[HINT: "went" is the past tense of "go" — use it for yesterday]`
         : `[HINT: yesterday表示昨天，所以动词go要用过去式went。]`
 
-      let tagsPrompt = `\n\n## CORRECTED + HINT TAGS (REQUIRED FOR EVERY ENGLISH RESPONSE):\nWhenever the user writes something in English:\n1. You MUST append "[CORRECTED: <the fully corrected version of the user's sentence>]" at the end of your response. CRITICAL RULES for [CORRECTED:]:\n   - It MUST be a COMPLETE, standalone English sentence with a subject AND a verb. NEVER output a fragment, a noun phrase, or an incomplete clause.\n   - It MUST be 100% grammatically correct, natural, native-level English. No awkward phrasing, no dangling modifiers, no misplaced adverbs.\n   - Preserve the user's original meaning and intent — do not change what they wanted to say.\n   - (If the user's message contains Chinese characters, translate them into natural English so the corrected version is entirely in English.)\n2. If there was ANY grammar error you corrected in your reply (even implicitly via recast), you MUST ALSO append "${hintLangInstruction}" right after [CORRECTED:].\nExample: If user said "I go yesterday" and you corrected to "I went yesterday", append: "${hintExample}"\n3. (CRITICAL LOGICAL CONSISTENCY) The explanation in [HINT:] must be 100% logically consistent with the corrected sentence in [CORRECTED:]. For example, if you added "one" to the end of the sentence, do NOT say "no need to add one" in the hint. Double-check your explanation logic before outputting.\n4. If you appended [CORRECTED:], you MUST ALSO append "[SCENARIO: <a similar but different sentence testing the same grammar point, in Chinese> | <its correct English translation>]" right after [HINT:]. This will be used for the student's translation challenge.\nExample: If user said "I go yesterday" and you corrected to "I went yesterday", append: "[SCENARIO: 我昨天买了一本书。| I bought a book yesterday.]"\nNote: The [SCENARIO:] tag is a system-level metadata tag. It MUST always be in Chinese (中文) for the Chinese part because it is used for the database review challenge, even in PURE ENGLISH mode. Double check that it contains exactly one pipe character ("|") separating the Chinese and English.\n5. [MEMORY STORAGE] If the user mentions any personal facts about their life (e.g. job, hobbies, pets, preferences, plans) in their message, you MUST ALSO append "[MEMORY: {"key": "value"}]" containing that fact to save it to their profile. Example: If they say "I have a cat", append "[MEMORY: {"has_pet": "cat"}]". Keep keys and values short, simple, and factual.`
-      if (isReviewMode) {
-        tagsPrompt += `\n6. [CRITICAL FOR REVIEW MODE] If you determine the user has successfully resolved/corrected the error (Stage 1) or correctly applied the rule under the new scenario (Stage 2), you MUST ALSO append "[RESOLVED: ${targetErrorToReview ? targetErrorToReview.original_text : ''}]" at the very end of your response (after [HINT:]). This is mandatory to advance their progress.`
-      }
+      const tagsPrompt = `\n\n## CORRECTED + HINT TAGS (REQUIRED FOR EVERY ENGLISH RESPONSE):\nWhenever the user writes something in English:\n1. You MUST append "[CORRECTED: <the fully corrected version of the user's sentence>]" at the end of your response. CRITICAL RULES for [CORRECTED:]:\n   - It MUST be a COMPLETE, standalone English sentence with a subject AND a verb. NEVER output a fragment, a noun phrase, or an incomplete clause.\n   - It MUST be 100% grammatically correct, natural, native-level English. No awkward phrasing, no dangling modifiers, no misplaced adverbs.\n   - Preserve the user's original meaning and intent — do not change what they wanted to say.\n   - (If the user's message contains Chinese characters, translate them into natural English so the corrected version is entirely in English.)\n2. If there was ANY grammar or vocabulary error in the user's input, you MUST ALSO append "${hintLangInstruction}" right after [CORRECTED:].\n   CRITICAL ANTI-HALLUCINATION RULE FOR [HINT:]:\n   - If the user's input has NO grammar/vocabulary errors (e.g. only missing spaces after commas, or lowercase letters like "i" vs "I"), DO NOT output a [HINT:]!\n   - NEVER output a [HINT:] describing a rule that the user ALREADY followed! (e.g. if the user wrote "like to add", NEVER output a hint saying "must use like to add, don't omit to"). Double-check the user's actual text before outputting a hint.\nExample: If user said "I go yesterday" and you corrected to "I went yesterday", append: "${hintExample}"\n3. (CRITICAL LOGICAL CONSISTENCY) The explanation in [HINT:] must be 100% logically consistent with the corrected sentence in [CORRECTED:]. For example, if you added "one" to the end of the sentence, do NOT say "no need to add one" in the hint. Double-check your explanation logic before outputting.\n4. If you appended [CORRECTED:] and [HINT:], you MUST ALSO append "[SCENARIO: <a similar but different sentence testing the same grammar point, in Chinese> | <its correct English translation>]" right after [HINT:]. This will be used for the student's translation challenge.\nExample: If user said "I go yesterday" and you corrected to "I went yesterday", append: "[SCENARIO: 我昨天买了一本书。| I bought a book yesterday.]"\nNote: The [SCENARIO:] tag is a system-level metadata tag. It MUST always be in Chinese (中文) for the Chinese part because it is used for the database review challenge, even in PURE ENGLISH mode. Double check that it contains exactly one pipe character ("|") separating the Chinese and English.\n5. [MEMORY STORAGE] If the user mentions any personal facts about their life (e.g. job, hobbies, pets, preferences, plans) in their message, you MUST ALSO append "[MEMORY: {"key": "value"}]" containing that fact to save it to their profile. Example: If they say "I have a cat", append "[MEMORY: {"has_pet": "cat"}]". Keep keys and values short, simple, and factual.`
       finalSystemPrompt += tagsPrompt
+    } else if (isEnglish && suppressExplicitCorrections) {
+      finalSystemPrompt += `\n\n## CONFIDENCE WINDOW — HIGHEST PRIORITY
+- Do not output [CORRECTED:], [HINT:], [SCENARIO:], or mastery-control tags.
+- Do not call anything wrong, incorrect, a mistake, or an error.
+- Respond to the learner's meaning first.
+- If a useful correction exists, model it once inside a natural reply (recast) without explanation or contrast.
+- End with exactly one easy, relevant question.`
     }
 
     const activeKnowledgeGraph = isEnglish ? englishKnowledgeGraph : photographyKnowledgeGraph
@@ -887,7 +1098,16 @@ Instruct them to click the "Generate Placement Report" button below to view the 
         const nodeName = knowledgeNode?.name || '当前话题'
         const isGlobal = sessionTheme === '全局温习' || sessionTheme === '全局针对训练'
         const nodeDisplayName = isGlobal ? '我们的全部对话' : nodeName
-        if (isReviewMode) {
+        if (activeReviewTarget && activeReviewTarget.originalText) {
+          actionPrompt = buildNaturalReplayPrompt({
+            category: activeReviewTarget.category,
+            originalText: activeReviewTarget.originalText,
+            correctedText: activeReviewTarget.correctedText,
+            recentContexts: targetErrorToReview?.used_challenges,
+            phase: 'opening',
+            outcome: 'pending',
+          })
+        } else if (isReviewMode) {
           if (targetErrorToReview) {
             const orig = targetErrorToReview.original_text
             const corr = targetErrorToReview.corrected_text || ''
@@ -1067,7 +1287,7 @@ Greeting prompt guidelines based on the "context_summary" in COACHING_CONTEXT:
       }
     } else if (isEnglish) {
       // 英语模块：后续对话
-      const correctedInstruction = /[a-zA-Z]{3,}/.test(userMessage)
+      const correctedInstruction = !suppressExplicitCorrections && /[a-zA-Z]{3,}/.test(userMessage)
         ? `\n⚠️ IMPORTANT: You MUST append exactly "[CORRECTED: <the fully corrected version of the user's sentence>]" at the very end of your response. The corrected sentence MUST be a complete standalone sentence with subject AND verb — never a fragment or phrase. It must be 100% grammatically correct, natural, native-level English.`
         : ''
       const correctionStrategy = (englishDiag && englishDiag.errorsInResponse.length > 0) ? (englishDiag.correctionType || 'recast') : 'recast'
@@ -1127,8 +1347,7 @@ If the user's message is just "I am ready to review.", you must warm-up the sess
 If they are submitting a correction attempt:
 - Evaluate if they corrected this past error successfully and naturally. Be extremely strict: the rephrased sentence must be 100% correct, natural, and native-like English (100% accuracy).
 - If it is 100% correct and natural, praise them warmly, explain the grammar rule in simple terms, AND THEN immediately provide a NEW, simple scenario challenge written in CHINESE ONLY (you MUST dynamically invent a new, custom daily context based on the current grammar point or topic - for instance, if the grammar is about adding sugar, invent a scenario about ordering coffee/tea; if it is about software, invent a scenario about building projects/tools; do NOT repeat the same computer repair scenario for different topics) testing the SAME grammar point. Ask them to translate it or respond in English. Do NOT provide any English words, blanks, hints, or structural hints in this scenario.
-- Crucially, you must append "[RESOLVED: ${orig}]" at the very end of your response.
-- If they did not succeed or if there are still minor errors, typos, or unnatural phrasing, do NOT show them the answer. Instead, explain why it is incorrect and use Recast and Scaffolding (e.g., give a gentle clue like "Close! Think about the verb tense here...", ask a scaffolding question), and encourage them to try rephrasing it again. Do NOT append the RESOLVED tag.
+- If they did not succeed or if there are still minor errors, typos, or unnatural phrasing, do NOT show them the answer. Instead, explain why it is incorrect and use Recast and Scaffolding (e.g., give a gentle clue like "Close! Think about the verb tense here...", ask a scaffolding question), and encourage them to try rephrasing it again.
 
 Keep the focus entirely on guiding them to perfect their past language expressions. Ask only one question. You may use up to 6 sentences for evaluation + explanation + next challenge. ${errorHint}${showChooseLangHint ? '\n\n⚠️ IMPORTANT: You MUST append exactly " [CHOOSE_LANG]" at the very end of your response to ask for language preference.' : ''}`
           } else {
@@ -1138,22 +1357,21 @@ The user's original error being reviewed is: "${orig}".
 Evaluate the user's latest response. Did they complete the challenge correctly, using the correct grammar form of "${type}"?
 
 If their sentence is grammatically correct, natural, and successfully applies the grammar rules of "${type}" (even if they slightly changed the scenario details, as long as the core grammar point is used correctly):
-- Praise them warmly (e.g. "Spot on! Mastered!").
+- Praise them warmly (e.g. "Spot on — that sounded natural!").
 - Briefly explain why it is correct.
 - Do NOT ask any follow-up questions. Do NOT give them any more challenges. The review session is now complete.
-- Crucially, you must append "[RESOLVED: ${orig}]" at the very end of your response to mark this error as fully conquered!
 
 If they made grammatical errors, typos, or failed to apply the correct grammar form of "${type}":
 - Do NOT give them the answer.
 - Explain gently what was wrong.
-- Use Recast and Scaffolding to give a clue, and ask them to try rewriting it. Do NOT append the RESOLVED tag.
+- Use Recast and Scaffolding to give a clue, and ask them to try rewriting it.
 
 Keep the focus entirely on verifying their grammar application. Ask at most one question (only if they got it wrong). You may use up to 4 sentences. ${errorHint}${showChooseLangHint ? '\n\n⚠️ IMPORTANT: You MUST append exactly " [CHOOSE_LANG]" at the very end of your response to ask for language preference.' : ''}`
           }
         } else {
           actionPrompt = `You are in "Review Mode".
 Evaluate the user's latest response. Did they correct the mistake successfully?
-If they did, praise them and append "[RESOLVED: <original_mistake>]" at the end. Otherwise give them a hint and ask them to try again.${showChooseLangHint ? '\n\n⚠️ IMPORTANT: You MUST append exactly " [CHOOSE_LANG]" at the very end of your response to ask for language preference.' : ''}`
+If they did, respond naturally to what they meant and acknowledge the improvement briefly. Otherwise give them a hint and ask them to try again.${showChooseLangHint ? '\n\n⚠️ IMPORTANT: You MUST append exactly " [CHOOSE_LANG]" at the very end of your response to ask for language preference.' : ''}`
         }
       } else if (isPracticeMode) {
         actionPrompt = `You are in "Targeted Practice Mode" (针对训练模式).
@@ -1327,6 +1545,16 @@ ${conversationSoFar}
 不要直接给答案。每次只问一个问题。如果用户表达了规律性认识，确认并命名它。`
     }
 
+    if (isEnglish && contractBootstrap && effectiveLearningContract) {
+      actionPrompt = `The learner's latest message describes where they want to use English. It is onboarding intent, not an English answer to assess.
+Briefly acknowledge the goal, then begin a tiny real-life conversation adapted to the CURRENT LEARNING CONTRACT.
+Do not mention inference, assessment, CEFR, mistakes, grammar, or correction.
+Ask exactly ONE easy English question they can answer immediately. Keep the whole response to at most three short sentences.`
+    } else if (isEnglish && isConfidenceWindow) {
+      actionPrompt += `\n\nCONFIDENCE-WINDOW OVERRIDE:
+Respond to what the learner means before anything else. If their English can be improved, naturally reuse the improved form once in your own sentence. Never name or explain the change, never show a before/after comparison, and ask exactly one achievable follow-up question.`
+    }
+
     // 英语模式：清除 actionPrompt 中所有中文指令，替换为对应英文
     if (isEnglishPref && actionPrompt) {
       actionPrompt = actionPrompt
@@ -1353,13 +1581,21 @@ ${conversationSoFar}
     }
 
     // 每个语言模式追加统一的结构化输出格式指令
-    const langEnforcementSuffix = isEnglishPref
-      ? '\n\n## OUTPUT LANGUAGE — ENGLISH ONLY\nYour entire user-facing response must be in English only. Zero Chinese characters outside of machine control tags like [CORRECTED: ...], [HINT: ...], [RESOLVED: ...]. Machine control tags in square brackets are backend metadata and are exempt from the zero-Chinese rule.'
+    const contractSupport = effectiveLearningContract?.support || effectivePref
+    const confidenceLanguageSuffix = contractSupport === 'english'
+      ? '\n\n## OUTPUT DURING CONTRACT START\nUse English only. Keep it short and understandable from context. Do not include teaching notes or correction metadata.'
+      : contractSupport === 'chinese'
+        ? '\n\n## OUTPUT DURING CONTRACT START\nLead with short, easy English. You may add one brief Chinese meaning aid if needed, but do not give a grammar explanation or correction note.'
+        : '\n\n## OUTPUT DURING CONTRACT START\nUse natural, easy English with at most one brief Chinese support phrase when needed. Do not give a grammar explanation or correction note.'
+    const langEnforcementSuffix = suppressExplicitCorrections
+      ? confidenceLanguageSuffix
+      : isEnglishPref
+      ? '\n\n## OUTPUT LANGUAGE — ENGLISH ONLY\nYour entire user-facing response must be in English only. Zero Chinese characters outside of machine metadata tags like [CORRECTED: ...] and [HINT: ...].'
       : isBalancedPref
-      ? `\n\n## OUTPUT FORMAT — BALANCED\n${isReviewMode ? 'CRITICAL REVIEW MODE INSTRUCTION: Do NOT reveal the correct English translation or exact answer in brackets! ONLY provide the Chinese scenario prompt for translation.\n[English greeting]\n[English translation challenge]' : (userMessage === 'I am ready to review.' ? 'Your response MUST follow this structure:\n[English greeting]\n(提示：用中文解释错题病因与改正思路) — a clear Chinese explanation in brackets\n[English rewrite challenge]' : 'Your response must include these elements (in order):\n[English greeting/conversation]\n(提示：中文语法提示) — a short Chinese hint in brackets\n[English challenge/question]')}${isReviewMode ? '\n[RESOLVED: ' + (targetErrorToReview ? targetErrorToReview.original_text : '') + '] — (CRITICAL: Only append this if the user successfully corrected the error (Stage 1) or correctly applied the rule under the new scenario (Stage 2))' : ''}\n\nYou MUST follow this order.`
-      : `\n\n## OUTPUT FORMAT — CHINESE\n${isReviewMode ? 'CRITICAL REVIEW MODE INSTRUCTION: Do NOT reveal the correct English translation or exact answer in brackets! ONLY provide the Chinese scenario prompt for translation.\n[一句英文开场]\n【中文翻译任务】— 请用英文翻译给出的全新场景句子' : (userMessage === 'I am ready to review.' ? 'Your response MUST follow this structure:\n[一句英文开场]\n【中文语法讲解】— 详细说明用户错题的病因与改正线索, at least 2-3 sentences\n（改写挑战）— in English' : 'Your response must use this structure:\n[一句英文开场]\n【中文语法讲解】— explain the grammar in Chinese 大白话, at least 2-3 sentences\n（挑战/问题）— in English')}${isReviewMode ? '\n[RESOLVED: ' + (targetErrorToReview ? targetErrorToReview.original_text : '') + '] — (CRITICAL: Only append this if the user successfully corrected the error (Stage 1) or correctly applied the rule under the new scenario (Stage 2))' : ''}\n\nYou MUST follow this order.`
+      ? `\n\n## OUTPUT FORMAT — BALANCED\n${isReviewMode ? 'CRITICAL REVIEW MODE INSTRUCTION: Do NOT reveal the correct English translation or exact answer in brackets! ONLY provide the Chinese scenario prompt for translation.\n[English greeting]\n[English translation challenge]' : (userMessage === 'I am ready to review.' ? 'Your response MUST follow this structure:\n[English greeting]\n(提示：用中文解释错题病因与改正思路) — a clear Chinese explanation in brackets\n[English rewrite challenge]' : 'Your response must include these elements (in order):\n[English greeting/conversation]\n(提示：中文语法提示) — a short Chinese hint in brackets\n[English challenge/question]')}\n\nYou MUST follow this order.`
+      : `\n\n## OUTPUT FORMAT — CHINESE\n${isReviewMode ? 'CRITICAL REVIEW MODE INSTRUCTION: Do NOT reveal the correct English translation or exact answer in brackets! ONLY provide the Chinese scenario prompt for translation.\n[一句英文开场]\n【中文翻译任务】— 请用英文翻译给出的全新场景句子' : (userMessage === 'I am ready to review.' ? 'Your response MUST follow this structure:\n[一句英文开场]\n【中文语法讲解】— 详细说明用户错题病因与改正思路, at least 2-3 sentences\n（改写挑战）— in English' : 'Your response must use this structure:\n[一句英文开场]\n【中文语法讲解】— explain the grammar in Chinese 大白话, at least 2-3 sentences\n（挑战/问题）— in English')}\n\nYou MUST follow this order.`
 
-    explanationPrefPrompt += langEnforcementSuffix
+    finalSystemPrompt += langEnforcementSuffix
 
     // 同时在 actionPrompt (user message) 末尾追加语言指令 — DeepSeek 对 user message 权重更高
     if (isEnglish && (isReviewMode || isPracticeMode)) {
@@ -1604,6 +1840,13 @@ ${skeleton}
           Jaccard = 0.5;
         }
 
+        // 词序防颠倒检测：如果词序严重颠倒错乱，降低得分为 0.5 阻止过关！
+        const isStage0WordOrderAligned = checkWordOrderAlignment(wordsAttempt, wordsCorrect);
+        if (!isStage0WordOrderAligned && Jaccard < 0.98) {
+          console.log('[Stage 0 Eval] Word order check failed! Blocking pass.', { wordsAttempt, wordsCorrect });
+          Jaccard = 0.5;
+        }
+
         console.log('[Local Review Eval Stage 0]', { Jaccard, wordsAttempt, wordsCorrect, isStage0SpellingAccurate })
 
         // 备选正确表达放行：用户答案没有语法错误且与原句不同，即使与参考答案用词不同也通过
@@ -1712,19 +1955,15 @@ ${skeleton}
 
           const whyReason0 = getWhyExplanation(targetErrorToReview.error_type || 'expression-chinglish', corrected || orig)
 
-          localAiResponse = `答对啦！成功通过第一关，进入第二关。
-          
-🌟 **原句纠正参考**：
+          localAiResponse = `Great job! You got it right!
+
+🌟 **地道表达参考**：
 "${corrected}"
 
-💡 **为什么要这样做？（底层机制与语法原理）**：
+💡 **语法原理**：
 ${whyReason0}
 
-下面进入第二关，请挑战在全新场景下应用该语法点。
-
-👉 **【新场景挑战】**：
-请将以下句子翻译为英文：
-“${cleanedChallengeCn}”`
+Great progress! Feel free to keep chatting.`
           isLocalReviewResponse = true
         } else {
           localAiResponse = generateStepByStepCritique(userMessage, corrected, targetErrorToReview.error_type || 'expression-chinglish', orig, typeName, false)
@@ -1907,18 +2146,15 @@ ${whyReason0}
             ? '恭喜！你已连续通过 1天、3天、7天 三重间隔复习验证，该语法薄弱点已彻底攻克并消除归档！'
             : `答对啦！掌握度提升至 ${newMastery}/3 级！将在 ${daysToNextReview} 天后在全新语境下为你推送下一次间隔复习。`
 
-          localAiResponse = `太棒了！你的翻译非常正确。
+          localAiResponse = `Awesome job! That was very natural.
 
-🌟 **标准地道英文参考**：
+🌟 **地道英文参考**：
 "${bestOption}"
 
-💡 **为什么要这样做？（底层机制与语法原理）**：
+💡 **语法原理**：
 ${whyReason1}
 
-📈 **间隔复习进展**：
-${masteryStatusText}
-
-[RESOLVED: ${orig}]`
+✨ ${masteryStatusText}`
           isLocalReviewResponse = true
         } else {
           // Stage 1 失败时：用 challengeAnswer（挑战答案）而不是 corrected（原始纠错句）做对比
@@ -1972,24 +2208,28 @@ ${masteryStatusText}
         if (providerContent) {
           aiResponse = providerContent
         } else {
-          console.warn('[AI Chat API] Provider returned an empty response; falling back to Mock.')
-          const fallbackRes = await mockAdapter.chat({
-            systemPrompt: finalSystemPromptWithContext,
-            messages: [{ role: 'user', content: finalUserContent }],
-          })
-          aiResponse = fallbackRes.content?.trim() || ''
+          throw new AIProviderError(
+            'The configured AI provider returned an empty response.',
+            provider.name,
+            502,
+            true,
+          )
         }
         // 成功调用 DeepSeek API 后，递增当日用量
         if (providerContent) {
           await incrementUsage(effectiveUserId)
         }
       } catch (chatApiErr: any) {
-        console.error('[AI Chat API Error - Falling back to Mock]:', chatApiErr)
-        const fallbackRes = await mockAdapter.chat({
-          systemPrompt: finalSystemPromptWithContext,
-          messages: [{ role: 'user', content: finalUserContent }],
-        })
-        aiResponse = fallbackRes.content
+        if (process.env.ALLOW_MOCK_AI === 'true' && provider.name !== 'mock') {
+          console.warn('[AI Chat API] Real provider failed; ALLOW_MOCK_AI=true so explicit test fallback is active.', chatApiErr)
+          const fallbackRes = await mockAdapter.chat({
+            systemPrompt: finalSystemPromptWithContext,
+            messages: [{ role: 'user', content: finalUserContent }],
+          })
+          aiResponse = fallbackRes.content
+        } else {
+          throw chatApiErr
+        }
       }
     }
 
@@ -2098,49 +2338,32 @@ ${masteryStatusText}
         }
       }
 
-      // 检查 AI 是否判定解决了某条历史错句，并更新数据库 noted_by_user = true
+      // 模型控制标签只做清理和观测，永远不能改变错题状态。
       const resolvedMatch = cleanedAiResponse.match(/\[RESOLVED(?::\s*([\s\S]*?))?\]/i) ||
                             cleanedAiResponse.match(/(?:^|\n|[\s.!?])RESOLVED:\s*([^\n.\]]+)/i) ||
                             cleanedAiResponse.match(/(?:^|\n|[\s.!?])RESOLVED\b/i)
 
-      console.log('=== [DEBUG REVIEW] ===');
-      console.log('cleanedAiResponse:', cleanedAiResponse);
-      if (resolvedMatch) {
-        console.log('resolvedMatch found!');
-        const rawResolvedText = resolvedMatch[1]?.trim() || ''
-        const cleanResolvedText = rawResolvedText.replace(/^["'*`“]+|["'*`”]+$/g, '').trim()
+      if (activeReviewTarget && targetErrorToReview && replayProgressPlan?.accepted) {
+        const completion = await completeReviewReplay(
+          supabase,
+          targetErrorToReview,
+          effectiveUserId,
+          replayProgressPlan,
+        )
+        goalSyncPending = goalSyncPending || completion.goalSyncPending
+        reviewGrowthEvidence = completion.evidence
         isResolved = true
-        resolvedText = cleanResolvedText || (targetErrorToReview ? targetErrorToReview.original_text : '')
-        
-        // 去除所有可能形式的 [RESOLVED] 标签，不展示给用户
-        finalAiResponse = finalAiResponse
-          .replace(/\[RESOLVED(?::\s*[\s\S]*?)?\]/gi, '')
-          .replace(/(?:^|\n|[\s.!?])RESOLVED:\s*[^\n.\]]+/gi, '')
-          .replace(/(?:^|\n|[\s.!?])RESOLVED\b/gi, '')
-          .trim()
-        console.log('finalAiResponse after strip:', finalAiResponse);
-        
-        try {
-          if (!targetErrorToReview) {
-            console.warn('[RESOLVED] targetErrorToReview is null, skipping UPDATE')
-          } else if (isReviewMode) {
-            // Review Mode 的归档由本地 mastery_level 状态机决定：
-            // L1 -> 1 天后复习，L2 -> 3 天后复习，L3 才 noted_by_user=true。
-            // 不允许通用 RESOLVED 解析把未满 L3 的错题提前消灭。
-            console.log('[RESOLVED] Review Mode detected; skip generic noted_by_user update.')
-          } else {
-            // 本地逻辑直接将该错句完全攻克，打上 noted_by_user 标记
-            const { error: updateErr } = await safeUpdateErrorRecord(supabase, targetErrorToReview.id, effectiveUserId, { noted_by_user: true })
-            if (updateErr) {
-              console.error('[Error Records Update Failed]:', updateErr)
-              throw new Error(`Database update failed: ${updateErr.message}`)
-            }
-          }
-        } catch (dbErr) {
-          console.error('[Error Resolve Failed]:', dbErr)
-          throw dbErr
-        }
+        resolvedText = targetErrorToReview.original_text
       }
+
+      if (resolvedMatch) {
+        console.warn('[Model control tag ignored] Mastery is owned by deterministic review evidence.')
+      }
+      finalAiResponse = finalAiResponse
+        .replace(/\[RESOLVED(?::\s*[\s\S]*?)?\]/gi, '')
+        .replace(/(?:^|\n|[\s.!?])RESOLVED:\s*[^\n.\]]+/gi, '')
+        .replace(/(?:^|\n|[\s.!?])RESOLVED\b/gi, '')
+        .trim()
 
 
       
@@ -2177,6 +2400,10 @@ ${masteryStatusText}
       }
     }
 
+    if (suppressExplicitCorrections) {
+      finalAiResponse = keepOnlyLastQuestion(finalAiResponse)
+    }
+
     // --- 8. 记录 AI 消息 ---
     await supabase.from('messages').insert({
       session_id: sessionId,
@@ -2188,6 +2415,8 @@ ${masteryStatusText}
       metadata: {
         scaffoldLevel: regulation.newScaffoldLevel,
         emotionalState: diagResult.emotionalState,
+        resolvedReviewTargetId: reviewGrowthEvidence?.targetId,
+        reviewEvidence: reviewGrowthEvidence || undefined,
       },
     })
 
@@ -2203,10 +2432,21 @@ ${masteryStatusText}
           computeTargetFix(firstDetectedError)
         )
       : null
-    const normalizedCorrectedText = extractedCorrectedText || fallbackCorrectedText
+    const normalizedCorrectedText = selectUsableCorrection(
+      userMessage,
+      extractedCorrectedText,
+      fallbackCorrectedText,
+    )
+    const hasValidatedErrorEvidence = Boolean(
+      !isReviewMode &&
+      !isSingleWordOrGreeting &&
+      !suppressExplicitCorrections &&
+      normalizedCorrectedText &&
+      isEligibleLearningEvidence(userMessage, normalizedCorrectedText)
+    )
 
     // --- 8.5 记录英语错误（带有提取到的 corrected_text） ---
-    if (!isReviewMode && !isSingleWordOrGreeting && isEnglish && englishDiag && englishDiag.errorsInResponse.length > 0) {
+    if (isEnglish && hasValidatedErrorEvidence && englishDiag && englishDiag.errorsInResponse.length > 0) {
       try {
         const errorInserts = englishDiag.errorsInResponse.map(e => {
           const cleanText = e.originalText.replace(/^\.\.\.|\.\.\.$/g, '').trim() || userMessage
@@ -2225,7 +2465,7 @@ ${masteryStatusText}
             error_type: e.errorType,
             error_pattern: e.errorType,
             severity: e.severity,
-            explanation: `"${userMessage}" 有个${e.errorType}类错误。正确说法是"${normalizedCorrectedText || '...'}"。试着多用几次，你会自然掌握。`,
+            explanation: `"${userMessage}" 还有一种更自然的表达："${normalizedCorrectedText || cleanText}"。系统会把它放回后续真实场景里，帮助你逐渐形成直觉。`,
             review_scenario: scenarioText,
             review_challenge: parseLegacyReviewScenario(scenarioText),
             review_checkpoint: 'correction',
@@ -2239,37 +2479,34 @@ ${masteryStatusText}
       } catch (dbErr) {
         console.error('[Error Records Insertion Failed]:', dbErr)
       }
-    } else if (!isReviewMode && !isSingleWordOrGreeting && isEnglish && normalizedCorrectedText) {
+    } else if (isEnglish && hasValidatedErrorEvidence && normalizedCorrectedText) {
       // LLM detected an error (via [CORRECTED:] tag) that regex engine missed
-      const norm = (s: string) => s.replace(/[.!?，。？！…\s]+$/g, '').toLowerCase().trim()
-      if (norm(normalizedCorrectedText) !== norm(userMessage)) {
-        try {
-          const errChallenges = LOCAL_TRANSLATION_CHALLENGES['expression-chinglish']
-          const matchedChallenge = findBestMatchingChallenge(normalizedCorrectedText, errChallenges, [], userMessage)
-          const scenarioText = (extractedScenarioText && extractedScenarioText.includes('|'))
-            ? `【新场景挑战】请用英文翻译以下句子：“${extractedScenarioText.split('|')[0].trim()}” | ${extractedScenarioText.split('|')[1].trim()}`
-            : `【新场景挑战】请用英文翻译以下句子：“${matchedChallenge.cn}” | ${matchedChallenge.en}`
+      try {
+        const errChallenges = LOCAL_TRANSLATION_CHALLENGES['expression-chinglish']
+        const matchedChallenge = findBestMatchingChallenge(normalizedCorrectedText, errChallenges, [], userMessage)
+        const scenarioText = (extractedScenarioText && extractedScenarioText.includes('|'))
+          ? `【新场景挑战】请用英文翻译以下句子：“${extractedScenarioText.split('|')[0].trim()}” | ${extractedScenarioText.split('|')[1].trim()}`
+          : `【新场景挑战】请用英文翻译以下句子：“${matchedChallenge.cn}” | ${matchedChallenge.en}`
 
-          const { error: insertErr } = await safeInsertErrorRecord(supabase, {
-            user_id: effectiveUserId,
-            session_id: sessionId,
-            original_text: userMessage,
-            corrected_text: normalizedCorrectedText,
-            error_type: 'expression-chinglish',
-            error_pattern: 'expression-chinglish',
-            severity: 'moderate',
-            explanation: `"${userMessage}" 表达不够地道。更自然的说法是"${normalizedCorrectedText}"。英语母语者通常会这样说。`,
-            review_scenario: scenarioText,
-            review_challenge: parseLegacyReviewScenario(scenarioText),
-            review_checkpoint: 'correction',
-            review_goal_sync_pending: false,
-          })
-          if (insertErr) {
-            console.error('[Error Records LLM Fallback Failed]:', insertErr)
-          }
-        } catch (dbErr) {
-          console.error('[Error Records LLM Fallback Failed]:', dbErr)
+        const { error: insertErr } = await safeInsertErrorRecord(supabase, {
+          user_id: effectiveUserId,
+          session_id: sessionId,
+          original_text: userMessage,
+          corrected_text: normalizedCorrectedText,
+          error_type: 'expression-chinglish',
+          error_pattern: 'expression-chinglish',
+          severity: 'moderate',
+          explanation: `"${userMessage}" 还有一种更自然的表达："${normalizedCorrectedText}"。把它放回真实对话里多用几次，会更容易成为直觉。`,
+          review_scenario: scenarioText,
+          review_challenge: parseLegacyReviewScenario(scenarioText),
+          review_checkpoint: 'correction',
+          review_goal_sync_pending: false,
+        })
+        if (insertErr) {
+          console.error('[Error Records LLM Fallback Failed]:', insertErr)
         }
+      } catch (dbErr) {
+        console.error('[Error Records LLM Fallback Failed]:', dbErr)
       }
     }
 
@@ -2281,11 +2518,7 @@ ${masteryStatusText}
     }
 
     // --- 8.6 为错误创建星图发现记录（点亮星座节点） ---
-    const hadError = !isReviewMode && !isSingleWordOrGreeting && ((isEnglish && englishDiag && englishDiag.errorsInResponse.length > 0) ||
-      (isEnglish && normalizedCorrectedText && (() => {
-        const norm = (s: string) => s.replace(/[.!?，。？！…\s]+$/g, '').toLowerCase().trim()
-        return norm(normalizedCorrectedText) !== norm(userMessage)
-      })()))
+    const hadError = isEnglish && hasValidatedErrorEvidence
     if (hadError && activeNodeId) {
       try {
         const errorType = englishDiag?.errorsInResponse?.[0]?.errorType || 'expression-chinglish'
@@ -2293,8 +2526,8 @@ ${masteryStatusText}
           id: uuidv4(),
           session_id: sessionId,
           user_id: effectiveUserId,
-          title: `发现错误模式：${getFriendlyErrorName(errorType)}`,
-          summary: `你在"${activeNodeId}"的练习中出现了${getFriendlyErrorName(errorType)}相关的语法问题。已记录到错题本，可在「温习」页进行针对性强化。`,
+          title: `发现表达成长点：${getFriendlyErrorName(errorType)}`,
+          summary: `你在"${activeNodeId}"的练习中留下了一个值得继续内化的${getFriendlyErrorName(errorType)}表达。它已进入「表达足迹」，后续会在真实对话中自然重现。`,
           tags: [errorType, activeNodeId],
           source_round: round || 1,
           knowledge_node_id: activeNodeId,
@@ -2390,11 +2623,11 @@ ${masteryStatusText}
       targetErrorType: targetErrorTypeFriendly || undefined,
       userWeaknesses: userWeaknesses.length > 0 ? userWeaknesses : undefined,
       masteredWeakness,
-      // 前端纠错展示数据：correctedText 与用户原句不同（忽略尾标点）才算有错
-      detectedError: normalizedCorrectedText && (() => {
-        const norm = (s: string) => s.replace(/[.!?，。？！…\s]+$/g, '').toLowerCase().trim()
-        return norm(normalizedCorrectedText) !== norm(userMessage)
-      })() ? {
+      learningContract: effectiveLearningContract || undefined,
+      confidenceWindow: isConfidenceWindow || undefined,
+      reviewEvidence: reviewGrowthEvidence || undefined,
+      // 前端纠错展示与数据库共用同一质量门禁；前三轮只自然重述，不显示纠错卡。
+      detectedError: !suppressExplicitCorrections && hasValidatedErrorEvidence && normalizedCorrectedText ? {
         errorType: firstDetectedError?.errorType || 'expression-chinglish',
         correctedText: normalizedCorrectedText,
         hintText: extractedHintText || undefined,
@@ -2413,6 +2646,7 @@ ${masteryStatusText}
       phase: isTask && !isEnglish ? 'reshoot_task' : phase || 'first_round',
       isAssessmentCompleted: activeIsAssessment && assistantMsgCount >= 4,
       resolvedText,
+      resolvedTargetId: reviewGrowthEvidence?.targetId,
       reviewStage: isReviewMode 
         ? (isStage0Passed ? 1 : 2) 
         : (targetErrorStage + 1),
@@ -2424,9 +2658,12 @@ ${masteryStatusText}
     })
   } catch (error: any) {
     console.error('[Chat API] Error:', error)
+    const status = error instanceof AIProviderError
+      ? (error.statusCode && error.statusCode >= 500 ? error.statusCode : 502)
+      : 500
     return NextResponse.json(
       { error: error.message || 'Chat failed' },
-      { status: 500 }
+      { status }
     )
   }
 }
@@ -2434,7 +2671,7 @@ ${masteryStatusText}
 // ============================================================
 // Safe Database Helper Wrappers (Handles missing remote columns)
 // ============================================================
-const REVIEW_STATE_COLUMNS = ['mastery_level', 'next_review_at', 'last_reviewed_at', 'review_checkpoint', 'review_goal_sync_pending'] as const
+const REVIEW_STATE_COLUMNS = ['mastery_level', 'next_review_at', 'last_reviewed_at', 'review_checkpoint', 'review_goal_sync_pending', 'used_challenges'] as const
 
 function isSchemaColumnError(error: any): boolean {
   const message = String(error?.message || '').toLowerCase()
@@ -2520,8 +2757,70 @@ async function safeUpdateErrorRecord(supabase: any, recordId: string, userId: st
   return { data, error };
 }
 
+async function completeReviewReplay(
+  supabase: any,
+  errorRecord: any,
+  userId: string,
+  plan: ReviewProgressPlan,
+) {
+  if (!plan.accepted || !plan.evidence) {
+    throw new Error('Review replay cannot be completed without accepted evidence')
+  }
+
+  const reviewedAt = new Date(plan.evidence.recordedAt)
+  const existingContexts = Array.isArray(errorRecord.used_challenges)
+    ? errorRecord.used_challenges.filter((item: unknown): item is string => typeof item === 'string')
+    : []
+  const nextContexts = plan.contextMarker && !existingContexts.includes(plan.contextMarker)
+    ? [...existingContexts, plan.contextMarker]
+    : existingContexts
+  const updates: Record<string, unknown> = {
+    mastery_level: plan.newMastery,
+    next_review_at: new Date(reviewedAt.getTime() + plan.intervalDays * 24 * 60 * 60 * 1000).toISOString(),
+    last_reviewed_at: reviewedAt.toISOString(),
+    noted_by_user: plan.isFullyMastered,
+    review_checkpoint: plan.checkpoint,
+    review_goal_sync_pending: false,
+    used_challenges: nextContexts,
+  }
+
+  if (!plan.isFullyMastered) {
+    updates.error_pattern = String(errorRecord.error_pattern || '').replace(/:stage-1$/, '')
+    updates.review_challenge = null
+  }
+
+  const { error: updateError } = await safeUpdateErrorRecord(supabase, errorRecord.id, userId, updates)
+  if (updateError) {
+    throw new Error(`Database update failed: ${updateError.message}`)
+  }
+
+  let goalSyncPending = false
+  const reviewNodeId = await resolveReviewSourceNodeId(supabase, errorRecord, userId)
+  if (reviewNodeId) {
+    try {
+      await recordCompletedReview(supabase, { userId, nodeId: reviewNodeId })
+    } catch (goalError) {
+      goalSyncPending = true
+      console.error('[Review Replay → Goal] review completed but goal progress sync failed:', goalError)
+      await markReviewGoalSyncPending(supabase, errorRecord.id, userId)
+    }
+  } else {
+    goalSyncPending = true
+    console.warn('[Review Replay → Goal] source session has no knowledge node; goal progress was not advanced')
+    await markReviewGoalSyncPending(supabase, errorRecord.id, userId)
+  }
+
+  return {
+    newMastery: plan.newMastery,
+    isFullyMastered: plan.isFullyMastered,
+    intervalDays: plan.intervalDays,
+    goalSyncPending,
+    evidence: plan.evidence,
+  }
+}
+
 async function selectErrorRecordById(supabase: any, recordId: string, userId: string) {
-  const fullColumns = 'id, user_id, session_id, original_text, corrected_text, error_type, error_pattern, severity, created_at, review_scenario, review_challenge, review_checkpoint, review_goal_sync_pending, mastery_level, next_review_at, last_reviewed_at, used_challenges'
+  const fullColumns = 'id, user_id, session_id, original_text, corrected_text, error_type, error_pattern, severity, noted_by_user, created_at, review_scenario, review_challenge, review_checkpoint, review_goal_sync_pending, mastery_level, next_review_at, last_reviewed_at, used_challenges'
   const fallbackColumns = 'id, user_id, session_id, original_text, corrected_text, error_type, error_pattern, severity, created_at'
 
   const full = await supabase
@@ -2779,28 +3078,31 @@ You must output exactly a JSON object in this format (or {"errors": []} if no er
           'expression-chinglish': [{ cn: '我非常喜欢看书。', en: 'I really like reading books.' }],
         }
 
-        const errorInserts = parsed.errors.map((e: any) => {
+        const errorInserts = parsed.errors.flatMap((e: any) => {
           const type = e.errorType || 'expression-chinglish'
           const defaultChallenge = (challenges[type] || challenges['expression-chinglish'])[0]
           const scenarioText = `【新场景挑战】请用英文翻译以下句子：“${defaultChallenge.cn}” | ${defaultChallenge.en}`
-          const cleanText = (e.originalText || '').trim() || userMessage
+          const correctedText = selectUsableCorrection(userMessage, e.correctedText)
+          if (!correctedText || !isEligibleLearningEvidence(userMessage, correctedText)) return []
 
-          return {
+          return [{
             user_id: userId,
             session_id: sessionId,
-            original_text: cleanText,
-            corrected_text: e.correctedText || null,
+            original_text: userMessage,
+            corrected_text: correctedText,
             error_type: type,
             error_pattern: type,
             severity: e.severity || 'minor',
-            explanation: `"${cleanText}" 有个${type}类错误。正确说法是"${e.correctedText || '...'}"。试着多用几次，你会自然掌握。`,
+            explanation: `"${userMessage}" 还有一种更自然的表达："${correctedText}"。系统会把它放回后续真实场景里，帮助你逐渐形成直觉。`,
             review_scenario: scenarioText,
             review_challenge: parseLegacyReviewScenario(scenarioText),
             review_checkpoint: 'correction',
             review_goal_sync_pending: false,
             created_at: new Date().toISOString(),
-          }
+          }]
         })
+
+        if (errorInserts.length === 0) return
 
         const { error } = await safeInsertErrorRecords(supabase, errorInserts)
         if (error) {
