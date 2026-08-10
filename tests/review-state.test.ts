@@ -81,6 +81,7 @@ describe('review growth evidence state machine', () => {
     expect(plan.reason).toBe('independent_use')
     expect(plan.newMastery).toBe(1)
     expect(plan.evidence?.stage).toBe('independent')
+    expect(plan.evidence?.recommendedDelayDays).toBe(1)
     expect(plan.isFullyMastered).toBe(false)
   })
 
@@ -114,12 +115,60 @@ describe('review growth evidence state machine', () => {
     expect(transferred.accepted).toBe(true)
     expect(transferred.reason).toBe('transfer_use')
     expect(transferred.newMastery).toBe(3)
-    expect(transferred.evidence?.stage).toBe('transferred')
+    expect(transferred.evidence?.stage).toBe('consolidating')
+    expect(transferred.evidence?.recommendedDelayDays).toBe(7)
+    expect(transferred.isFullyMastered).toBe(false)
+    expect(transferred.checkpoint).toBe('scheduled')
+  })
+
+  it('requires the delayed retention check before claiming stable mastery', () => {
+    const previousContext = 'At an airport counter, a traveler changes a booking.'
+    const early = planSuccessfulReplay({
+      targetId: 'review-1',
+      currentMastery: 3,
+      currentCheckpoint: 'scheduled',
+      nextReviewAt: '2026-08-16T10:00:00.000Z',
+      recordedAt: '2026-08-10T10:00:00.000Z',
+      observedText: 'I would like to add breakfast.',
+      evaluation: evaluateReplayTarget('I would like to add breakfast.', {
+        originalText: 'I would like add breakfast.',
+        correctedText: 'I would like to add breakfast.',
+      }),
+      context: 'At a hotel desk, a guest changes a reservation.',
+      usedContexts: [getReplayContextMarker(previousContext)],
+    })
+
+    expect(early.accepted).toBe(false)
+    expect(early.reason).toBe('retention_not_due')
+    expect(early.isFullyMastered).toBe(false)
+
+    const retained = planSuccessfulReplay({
+      targetId: 'review-1',
+      currentMastery: 3,
+      currentCheckpoint: 'scheduled',
+      nextReviewAt: '2026-08-16T10:00:00.000Z',
+      recordedAt: '2026-08-17T10:00:00.000Z',
+      observedText: 'I would like to add breakfast.',
+      evaluation: evaluateReplayTarget('I would like to add breakfast.', {
+        originalText: 'I would like add breakfast.',
+        correctedText: 'I would like to add breakfast.',
+      }),
+      context: 'At a hotel desk, a guest changes a reservation.',
+      usedContexts: [getReplayContextMarker(previousContext)],
+    })
+
+    expect(retained.accepted).toBe(true)
+    expect(retained.reason).toBe('retention_use')
+    expect(retained.evidence?.stage).toBe('transferred')
+    expect(retained.evidence?.recommendedDelayDays).toBe(0)
+    expect(retained.isFullyMastered).toBe(true)
+    expect(retained.checkpoint).toBe('mastered')
   })
 
   it('does not let a stale completion boolean override an explicit lower mastery level', () => {
     expect(getReviewGrowthStage({ noted_by_user: true, mastery_level: 0 })).toBe('internalizing')
     expect(getReviewGrowthStage({ mastery_level: 2 })).toBe('transfer_ready')
+    expect(getReviewGrowthStage({ mastery_level: 3, review_checkpoint: 'scheduled' })).toBe('consolidating')
     expect(getReviewGrowthStage({ mastery_level: 3 })).toBe('transferred')
   })
 

@@ -93,14 +93,19 @@ function ErrorCard({ record, onReplay }: { record: any, onReplay: (record: any) 
   const stageCopy = getReviewGrowthStageCopy(growthStage);
   const [isExpanded, setIsExpanded] = useState(false);
   const isTransferred = growthStage === 'transferred';
-  const stageColor = isTransferred
+  const isWaitingForRetention = growthStage === 'consolidating' && !record.isDue;
+  const stageColor = isTransferred || growthStage === 'consolidating'
     ? tokens.gold
     : growthStage === 'transfer_ready'
       ? tokens.teal
       : tokens.textSecondary;
   const replayLabel = growthStage === 'internalizing'
     ? '在对话中再遇见'
-    : '换个场景再用';
+    : growthStage === 'consolidating'
+      ? record.isDue
+        ? '进行稳固确认'
+        : `${record.nextReviewLabel}稳固确认`
+      : '换个场景再用';
 
   return (
     <div
@@ -218,6 +223,8 @@ function ErrorCard({ record, onReplay }: { record: any, onReplay: (record: any) 
         {!isTransferred && (
           <button
             onClick={() => onReplay(record)}
+            disabled={isWaitingForRetention}
+            title={isWaitingForRetention ? '间隔复习时间到后即可进行稳固确认' : undefined}
             style={{
               display: "flex",
               alignItems: "center",
@@ -230,7 +237,8 @@ function ErrorCard({ record, onReplay }: { record: any, onReplay: (record: any) 
               fontSize: 11,
               fontFamily: "Inter, sans-serif",
               fontWeight: 600,
-              cursor: "pointer",
+              cursor: isWaitingForRetention ? "not-allowed" : "pointer",
+              opacity: isWaitingForRetention ? 0.55 : 1,
               transition: "all 0.2s ease",
             }}
           >
@@ -418,7 +426,11 @@ export function ReviewSection() {
     || records.find(record => record.growthStage !== 'transferred')
     || null;
   const recommendationReason = recommendedRecord
-    ? recommendedRecord.growthStage === 'transfer_ready'
+    ? recommendedRecord.growthStage === 'consolidating'
+      ? recommendedRecord.isDue
+        ? '已经完成迁移，并经过了足够间隔；现在适合做一次轻量确认，验证是否真正稳固。'
+        : `已经完成新场景迁移，系统会在 ${recommendedRecord.nextReviewLabel}开放稳固确认。`
+      : recommendedRecord.growthStage === 'transfer_ready'
       ? '已经有稳定的独立表达证据，适合换一个真实场景看看能否自然迁移。'
       : recommendedRecord.growthStage === 'independent'
         ? '你已经独立用出过一次；再次自然遇见，比机械重复更容易形成长期记忆。'
@@ -465,6 +477,7 @@ export function ReviewSection() {
               <button
                 type="button"
                 onClick={() => startReplay(recommendedRecord)}
+                disabled={recommendedRecord.growthStage === 'consolidating' && !recommendedRecord.isDue}
                 style={{
                   display: 'inline-flex',
                   alignItems: 'center',
@@ -476,10 +489,13 @@ export function ReviewSection() {
                   color: '#101010',
                   fontSize: 11,
                   fontWeight: 700,
-                  cursor: 'pointer',
+                  cursor: recommendedRecord.growthStage === 'consolidating' && !recommendedRecord.isDue ? 'not-allowed' : 'pointer',
+                  opacity: recommendedRecord.growthStage === 'consolidating' && !recommendedRecord.isDue ? 0.55 : 1,
                 }}
               >
-                接受这次建议 <ChevronRight size={13} />
+                {recommendedRecord.growthStage === 'consolidating' && !recommendedRecord.isDue
+                  ? `${recommendedRecord.nextReviewLabel}开放`
+                  : '接受这次建议'} <ChevronRight size={13} />
               </button>
             </div>
           )}
@@ -500,7 +516,7 @@ export function ReviewSection() {
                 <div style={{ flex: 1, background: '#ffffff04', borderRadius: 10, padding: "10px 12px" }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 5, marginBottom: 5 }}>
                     <Flame size={14} color={tokens.gold} />
-                    <span style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 10, color: tokens.textSecondary }}>已有迁移证据</span>
+                    <span style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 10, color: tokens.textSecondary }}>已稳固掌握</span>
                   </div>
                   <div style={{ fontSize: 20, fontFamily: "'Fraunces', serif", color: tokens.textPrimary }}>{transferredCount}</div>
                 </div>

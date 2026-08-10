@@ -6,9 +6,10 @@ export type ReviewGrowthStage =
   | 'internalizing'
   | 'independent'
   | 'transfer_ready'
+  | 'consolidating'
   | 'transferred'
 
-export type ReviewEvidenceKind = 'independent_use' | 'transfer_use'
+export type ReviewEvidenceKind = 'independent_use' | 'transfer_use' | 'retention_use'
 
 export interface ReviewGrowthEvidence {
   version: 1
@@ -21,6 +22,8 @@ export interface ReviewGrowthEvidence {
   referenceText: string
   score: number
   recordedAt: string
+  recommendedDelayDays: number
+  nextReviewAt: string | null
   title: string
   detail: string
   nextAction: string
@@ -28,7 +31,13 @@ export interface ReviewGrowthEvidence {
 
 export interface ReviewProgressPlan {
   accepted: boolean
-  reason: 'independent_use' | 'transfer_use' | 'context_not_novel' | 'already_transferred'
+  reason:
+    | 'independent_use'
+    | 'transfer_use'
+    | 'retention_use'
+    | 'context_not_novel'
+    | 'retention_not_due'
+    | 'already_transferred'
   newMastery: number
   isFullyMastered: boolean
   intervalDays: number
@@ -53,6 +62,8 @@ interface ReviewProgressInput {
   evaluation: ReplayTargetEvaluation
   context: string
   usedContexts?: unknown
+  currentCheckpoint?: unknown
+  nextReviewAt?: unknown
   recordedAt?: string
 }
 
@@ -71,9 +82,13 @@ const STAGE_COPY: Record<ReviewGrowthStage, { label: string; detail: string }> =
     label: '等待迁移验证',
     detail: '已经在不同时间独立用出，下一次会换一个真实场景验证迁移。',
   },
+  consolidating: {
+    label: '等待稳固确认',
+    detail: '已经在新场景中迁移成功；系统会在 7 天后进行一次轻量确认。',
+  },
   transferred: {
-    label: '已在新场景用出',
-    detail: '已经获得无提示、新场景中的迁移证据。',
+    label: '已稳固掌握',
+    detail: '经过间隔后仍能在新场景中自然用出，已经获得稳固掌握证据。',
   },
 }
 
@@ -152,7 +167,12 @@ export function getReviewGrowthStage(record: ReviewStateRecord): ReviewGrowthSta
   const noted = record.noted_by_user ?? record.notedByUser
   const checkpoint = record.review_checkpoint ?? record.reviewCheckpoint
 
-  if (mastery >= 3) return 'transferred'
+  if (mastery >= 3) {
+    // New L3 records stay visible for one delayed retention check. Legacy L3
+    // rows without this explicit checkpoint keep their completed status.
+    if (checkpoint === 'scheduled' && noted !== true) return 'consolidating'
+    return 'transferred'
+  }
   // Preserve truly legacy completed rows, but never let a stale boolean turn an
   // explicit L0-L2 record into false transfer evidence.
   if (!hasExplicitMastery && (noted === true || checkpoint === 'mastered')) return 'transferred'
@@ -168,9 +188,16 @@ export function getReviewGrowthStageCopy(stage: ReviewGrowthStage) {
 function evidenceCopy(stage: ReviewGrowthStage): Pick<ReviewGrowthEvidence, 'title' | 'detail' | 'nextAction'> {
   if (stage === 'transferred') {
     return {
-      title: '这次迁移已经有证据了',
-      detail: '你没有依靠纠错提示，就在新的对话场景中自然用出了这个表达。',
-      nextAction: '可以继续自由聊天，也可以在结束时查看完整成长回顾。',
+      title: '这个表达已经稳固掌握',
+      detail: '经过间隔后，你仍然没有依靠提示就在新场景中自然用出了这个表达。',
+      nextAction: '它会退出主动重演；以后只需要在真实交流中自然使用。',
+    }
+  }
+  if (stage === 'consolidating') {
+    return {
+      title: '你已经把它迁移到新场景了',
+      detail: '这次是在明显不同的对话场景中独立用出，已经形成迁移证据。',
+      nextAction: '系统已安排 7 天后的轻量确认；届时再次自然用出才会标记为稳固掌握。',
     }
   }
   if (stage === 'transfer_ready') {
@@ -189,15 +216,74 @@ function evidenceCopy(stage: ReviewGrowthStage): Pick<ReviewGrowthEvidence, 'tit
 
 export function planSuccessfulReplay(input: ReviewProgressInput): ReviewProgressPlan {
   const currentMastery = clampMastery(input.currentMastery)
-  const intervalDays = nextReviewIntervalDays(currentMastery)
+  const recordedAt = input.recordedAt || new Date().toISOString()
+  const recordedAtMs = Date.parse(recordedAt)
+  const scheduledAtMs = typeof input.nextReviewAt === 'string'
+    ? Date.parse(input.nextReviewAt)
+    : Number.NaN
+  const isRetentionAttempt = currentMastery >= 3 && input.currentCheckpoint === 'scheduled'
 
   if (currentMastery >= 3) {
+    if (isRetentionAttempt) {
+      if (Number.isFinite(scheduledAtMs) && Number.isFinite(recordedAtMs) && recordedAtMs < scheduledAtMs) {
+        return {
+          accepted: false,
+          reason: 'retention_not_due',
+          newMastery: 3,
+          isFullyMastered: false,
+          intervalDays: Math.max(1, Math.ceil((scheduledAtMs - recordedAtMs) / (24 * 60 * 60 * 1000))),
+          checkpoint: 'scheduled',
+          contextMarker: null,
+          evidence: null,
+        }
+      }
+
+      if (!isNovelReplayContext(input.context, input.usedContexts)) {
+        return {
+          accepted: false,
+          reason: 'context_not_novel',
+          newMastery: 3,
+          isFullyMastered: false,
+          intervalDays: 0,
+          checkpoint: 'scheduled',
+          contextMarker: null,
+          evidence: null,
+        }
+      }
+
+      const copy = evidenceCopy('transferred')
+      return {
+        accepted: true,
+        reason: 'retention_use',
+        newMastery: 3,
+        isFullyMastered: true,
+        intervalDays: 0,
+        checkpoint: 'mastered',
+        contextMarker: getReplayContextMarker(input.context),
+        evidence: {
+          version: 1,
+          targetId: input.targetId,
+          kind: 'retention_use',
+          stage: 'transferred',
+          previousMastery: 3,
+          masteryLevel: 3,
+          observedText: cleanText(input.observedText, 500),
+          referenceText: cleanText(input.evaluation.referenceAnswer, 500),
+          score: Math.max(0, Math.min(1, input.evaluation.score)),
+          recordedAt,
+          recommendedDelayDays: 0,
+          nextReviewAt: null,
+          ...copy,
+        },
+      }
+    }
+
     return {
       accepted: false,
       reason: 'already_transferred',
       newMastery: 3,
       isFullyMastered: true,
-      intervalDays,
+      intervalDays: 0,
       checkpoint: 'mastered',
       contextMarker: null,
       evidence: null,
@@ -219,19 +305,27 @@ export function planSuccessfulReplay(input: ReviewProgressInput): ReviewProgress
   }
 
   const newMastery = Math.min(3, currentMastery + 1)
-  const stage = getReviewGrowthStage({ mastery_level: newMastery })
+  const intervalDays = nextReviewIntervalDays(newMastery)
+  const checkpoint: ReviewCheckpoint = 'scheduled'
+  const stage = getReviewGrowthStage({
+    mastery_level: newMastery,
+    review_checkpoint: checkpoint,
+    noted_by_user: false,
+  })
   const isFullyMastered = stage === 'transferred'
-  const nextIntervalDays = nextReviewIntervalDays(newMastery)
-  const kind: ReviewEvidenceKind = isFullyMastered ? 'transfer_use' : 'independent_use'
+  const kind: ReviewEvidenceKind = stage === 'consolidating' ? 'transfer_use' : 'independent_use'
   const copy = evidenceCopy(stage)
+  const nextReviewAt = Number.isFinite(recordedAtMs)
+    ? new Date(recordedAtMs + intervalDays * 24 * 60 * 60 * 1000).toISOString()
+    : null
 
   return {
     accepted: true,
     reason: kind,
     newMastery,
     isFullyMastered,
-    intervalDays: nextIntervalDays,
-    checkpoint: isFullyMastered ? 'mastered' : 'scheduled',
+    intervalDays,
+    checkpoint,
     contextMarker: getReplayContextMarker(input.context),
     evidence: {
       version: 1,
@@ -243,7 +337,9 @@ export function planSuccessfulReplay(input: ReviewProgressInput): ReviewProgress
       observedText: cleanText(input.observedText, 500),
       referenceText: cleanText(input.evaluation.referenceAnswer, 500),
       score: Math.max(0, Math.min(1, input.evaluation.score)),
-      recordedAt: input.recordedAt || new Date().toISOString(),
+      recordedAt,
+      recommendedDelayDays: intervalDays,
+      nextReviewAt,
       ...copy,
     },
   }
@@ -289,8 +385,8 @@ Keep a normal friend-like conversation.
 export function parseReviewGrowthEvidence(value: unknown): ReviewGrowthEvidence | null {
   if (!value || typeof value !== 'object') return null
   const candidate = value as Partial<ReviewGrowthEvidence>
-  const validKind = candidate.kind === 'independent_use' || candidate.kind === 'transfer_use'
-  const validStage = candidate.stage === 'independent' || candidate.stage === 'transfer_ready' || candidate.stage === 'transferred'
+  const validKind = candidate.kind === 'independent_use' || candidate.kind === 'transfer_use' || candidate.kind === 'retention_use'
+  const validStage = candidate.stage === 'independent' || candidate.stage === 'transfer_ready' || candidate.stage === 'consolidating' || candidate.stage === 'transferred'
   if (candidate.version !== 1 || !validKind || !validStage || typeof candidate.targetId !== 'string') return null
 
   return {
@@ -306,6 +402,12 @@ export function parseReviewGrowthEvidence(value: unknown): ReviewGrowthEvidence 
       ? Math.max(0, Math.min(1, candidate.score))
       : 0,
     recordedAt: cleanText(candidate.recordedAt, 80),
+    recommendedDelayDays: typeof candidate.recommendedDelayDays === 'number' && Number.isFinite(candidate.recommendedDelayDays)
+      ? Math.max(0, Math.floor(candidate.recommendedDelayDays))
+      : 0,
+    nextReviewAt: typeof candidate.nextReviewAt === 'string' && candidate.nextReviewAt.trim()
+      ? cleanText(candidate.nextReviewAt, 80)
+      : null,
     title: cleanText(candidate.title, 120),
     detail: cleanText(candidate.detail, 300),
     nextAction: cleanText(candidate.nextAction, 300),

@@ -177,7 +177,7 @@ function getEvidenceStatus(
   independentUse: string | null,
   growthStage: ReviewGrowthStage | null,
 ): SessionReportEvidenceStatus {
-  if (growthStage === 'transferred') return 'transferred'
+  if (growthStage === 'consolidating' || growthStage === 'transferred') return 'transferred'
   if (growthStage === 'independent' || growthStage === 'transfer_ready') return 'independent'
   if (error.resolved_in_session === true) return 'resolved'
   if (independentUse) return 'independent'

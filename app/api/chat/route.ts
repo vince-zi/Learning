@@ -810,6 +810,8 @@ export async function POST(request: Request) {
             evaluation: replayEvaluation,
             context: replayContext,
             usedContexts: targetErrorToReview.used_challenges,
+            currentCheckpoint: targetErrorToReview.review_checkpoint,
+            nextReviewAt: targetErrorToReview.next_review_at,
           })
           replayOutcome = replayProgressPlan.accepted ? 'accepted' : 'context_repeat'
         } else {
@@ -2776,7 +2778,9 @@ async function completeReviewReplay(
     : existingContexts
   const updates: Record<string, unknown> = {
     mastery_level: plan.newMastery,
-    next_review_at: new Date(reviewedAt.getTime() + plan.intervalDays * 24 * 60 * 60 * 1000).toISOString(),
+    next_review_at: plan.intervalDays > 0
+      ? new Date(reviewedAt.getTime() + plan.intervalDays * 24 * 60 * 60 * 1000).toISOString()
+      : null,
     last_reviewed_at: reviewedAt.toISOString(),
     noted_by_user: plan.isFullyMastered,
     review_checkpoint: plan.checkpoint,

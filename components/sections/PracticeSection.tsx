@@ -65,6 +65,18 @@ const QUICK_START_OPTIONS = [
   { label: '工作英语', intent: '我想练习工作、会议和面试场景中的英语。' },
 ] as const;
 
+interface ReviewReplayTarget {
+  id: string;
+  originalText: string;
+  correctedText: string;
+  category: string;
+}
+
+interface ReviewGrowthNoticeState {
+  evidence: ReviewGrowthEvidence;
+  target: ReviewReplayTarget | null;
+}
+
 function isNativeApp(): boolean {
   if (typeof window === 'undefined') return false;
   const capacitor = (window as unknown as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor;
@@ -393,7 +405,7 @@ export function PracticeSection() {
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [lastSessionId, setLastSessionId] = useState<string | null>(null);
   const [isInitializing, setIsInitializing] = useState(false);
-  const [reviewGrowthNotice, setReviewGrowthNotice] = useState<ReviewGrowthEvidence | null>(null);
+  const [reviewGrowthNotice, setReviewGrowthNotice] = useState<ReviewGrowthNoticeState | null>(null);
   const autoStartedReviewTargetRef = useRef<string | null>(null);
   const greetingStartedSessionRef = useRef<string | null>(null);
 
@@ -944,6 +956,22 @@ export function PracticeSection() {
     handleStartNewSession();
   }, [activeChatSessionId, activeReviewTargetId, isInitializing, handleStartNewSession]);
 
+  const handleStartNextReviewScene = () => {
+    const target = reviewGrowthNotice?.target;
+    if (!target) return;
+
+    setReviewGrowthNotice(null);
+    setActiveSessionId(null);
+    setSession(null);
+    greetingStartedSessionRef.current = null;
+    autoStartedReviewTargetRef.current = null;
+
+    const state = useSessionStore.getState();
+    state.setMessages([]);
+    state.setActiveChatSessionId(null);
+    state.setActiveReviewTarget(target);
+  };
+
   const handleResumeLastSession = () => {
     if (lastSessionId) {
       loadSessionMessages(lastSessionId);
@@ -1154,8 +1182,9 @@ export function PracticeSection() {
         const reviewEvidence = parseReviewGrowthEvidence(data.reviewEvidence);
         if (reviewEvidence) {
           // 规则引擎只记录成长证据；对话继续权始终留给用户。
+          const completedTarget = useSessionStore.getState().activeReviewTarget;
           setActiveReviewTarget(null);
-          setReviewGrowthNotice(reviewEvidence);
+          setReviewGrowthNotice({ evidence: reviewEvidence, target: completedTarget });
         } else if (data.celebration && !celebrationShownRef.current) {
           celebrationShownRef.current = true;
           setCelebrationBubbles(prev => [...prev, { id: `celeb_${Date.now()}`, ...data.celebration }]);
@@ -1457,7 +1486,8 @@ export function PracticeSection() {
 
               {reviewGrowthNotice && (
                 <ReviewGrowthNotice
-                  evidence={reviewGrowthNotice}
+                  evidence={reviewGrowthNotice.evidence}
+                  onStartNextScene={reviewGrowthNotice.target ? handleStartNextReviewScene : undefined}
                   onContinue={() => setReviewGrowthNotice(null)}
                   onEndSession={() => {
                     setReviewGrowthNotice(null);
